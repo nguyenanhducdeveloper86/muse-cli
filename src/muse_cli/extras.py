@@ -30,7 +30,12 @@ Topic: {query}
 Market: {market}. Platforms: {platforms}. Period: the last {days} days.
 Look at public content only: no new logins, no CAPTCHA, no private groups or DMs.
 Find up to {limit} recent posts, videos, threads or comments about this topic that show what people say and make
-(formats, hooks, slang, aesthetics, products, sentiment).
+(formats, hooks, slang, aesthetics, products, sentiment). Aim for at least 3 per platform.
+Where to look (public pages that open without logging in): TikTok search and hashtag pages (tiktok.com/search?q=..., tiktok.com/tag/...),
+sorted by recent; Instagram public reels and profiles; Facebook public pages, reels and public groups; Threads search.
+When the exact topic shows nothing on a platform, widen it (Vietnamese and English terms, hashtags, slang, the product category)
+before you report that platform in not_covered. Market first: posts by local accounts or in the local language; a global post
+may be listed when it is clearly being copied in this market (say so in "trend").
 Reply with ONE json code block and nothing else, shaped like this:
 {{"findings": [{{"url": "https://...", "platform": "tiktok|instagram|threads|facebook|youtube|x|reddit|pinterest|behance|web|news",
   "title": "", "excerpt": "caption or comment as seen, quoted", "author": "@account", "published_at": "YYYY-MM-DD",
