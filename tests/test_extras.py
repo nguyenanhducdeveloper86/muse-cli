@@ -62,6 +62,7 @@ class ListenTest(unittest.TestCase):
         self.assertEqual(r["thread"], "s1")
         self.assertIn("Topic: Sippy", seen["text"])
         self.assertIn("Never invent a URL", seen["text"])
+        self.assertNotIn("Team feedback", seen["text"])
         ev = lambda text, status="completed", seq=9: {"event_name": "message.assistant", "seq": seq, "payload": {"display_text": text, "status": status}}
         self.assertTrue(seen["accept"](ev(ANSWER), 1))
         self.assertFalse(seen["accept"](ev("on it, checking TikTok"), 1))
@@ -94,6 +95,15 @@ class GenerateTest(unittest.TestCase):
             none = X.generate("video", "a cup", None)
         self.assertTrue(none["ok"])  # the mp4 is picked for a video
         os.remove(none["path"])
+
+
+class NotesTest(unittest.TestCase):
+    def test_notes_reach_the_brief(self):
+        seen = {}
+        with patch.object(C, "load_config", return_value={}), patch.object(C, "connect", return_value=FakeGw()), \
+                patch.object(C, "send_message", side_effect=lambda gw, cfg, text, *a, **k: seen.update(text=text) or {"reply": {"text": ANSWER}}):
+            X.listen("x", thread="t", wait=1, notes="Avoid: shop ads")
+        self.assertIn("Team feedback on earlier findings (follow it):\nAvoid: shop ads", seen["text"])
 
 
 class WakeTest(unittest.TestCase):

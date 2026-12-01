@@ -39,6 +39,7 @@ Reply with ONE json code block and nothing else, shaped like this:
  "summary": "3-5 sentences: what is rising, how people talk about it",
  "not_covered": ["platforms or angles you could not check, and why"]}}
 Only list content you actually opened. Leave out every number you did not see. Never invent a URL."""
+NOTES = "\nTeam feedback on earlier findings (follow it):\n{notes}"
 
 
 # ---------------------------------------------------------------- listen
@@ -102,13 +103,15 @@ def _answer(ev, baseline):
 
 
 def listen(query, platforms=("tiktok", "instagram", "threads", "facebook"), days=7, limit=10, market="Vietnam",
-           thread=None, wait=600):
+           thread=None, wait=600, notes=None):
     cfg = C.load_config()
     gw = C.connect(cfg)
     try:
         if not thread:
             thread = C.start_session(gw, f"Listening: {query}"[:80]).get("session_id")
         brief = LISTEN_BRIEF.format(query=query, market=market, platforms=", ".join(platforms), days=days, limit=limit)
+        if notes and notes.strip():
+            brief += NOTES.format(notes=notes.strip()[:2000])
         res = C.send_message(gw, cfg, brief, thread, wait, accept=_answer)
         out = {"query": query, "thread": thread, "platforms": list(platforms), "days": days}
         if res.get("reply"):
@@ -291,7 +294,8 @@ MCP_TOOLS = [
      "inputSchema": _S({"prompt": {"type": "string"}, "output_path": {"type": "string"}, "timeout": {"type": "number"}}, ["prompt"])},
     {"name": "muse_listen", "description": "Social listening: the muse.ai agent reads recent public posts on a topic and returns findings (url, platform, excerpt, metrics seen, trend, sentiment) as JSON. Takes minutes.",
      "inputSchema": _S({"query": {"type": "string"}, "platforms": {"type": "array", "items": {"type": "string", "enum": list(PLATFORMS)}},
-                        "days": {"type": "number"}, "limit": {"type": "number"}, "timeout": {"type": "number"}}, ["query"])},
+                        "days": {"type": "number"}, "limit": {"type": "number"}, "timeout": {"type": "number"},
+                        "notes": {"type": "string", "description": "what fit or did not fit before; passed to the agent"}}, ["query"])},
 ]
 
 
@@ -304,7 +308,7 @@ def mcp_call(name, a):
         return generate(name.rsplit("_", 1)[1], a["prompt"], a.get("output_path"), int(a.get("timeout") or 300))
     if name == "muse_listen":
         return listen(a["query"], tuple(a.get("platforms") or ("tiktok", "instagram", "threads", "facebook")),
-                      int(a.get("days") or 7), int(a.get("limit") or 10), wait=int(a.get("timeout") or 600))
+                      int(a.get("days") or 7), int(a.get("limit") or 10), wait=int(a.get("timeout") or 600), notes=a.get("notes"))
     raise KeyError(name)
 
 
@@ -363,8 +367,9 @@ def register(sub):
     p.add_argument("--days", type=int, default=7); p.add_argument("--limit", type=int, default=10)
     p.add_argument("--market", default="Vietnam"); p.add_argument("--thread", default=None, help="reuse a side chat (default: a new one)")
     p.add_argument("--wait", type=int, default=600)
+    p.add_argument("--notes", default=None, help="feedback from earlier runs, passed to the agent (what fit, what to avoid)")
     p.set_defaults(fn=lambda a: C.out(listen(" ".join(a.query), tuple(x.strip() for x in a.platforms.split(",") if x.strip() in PLATFORMS),
-                                             a.days, a.limit, a.market, a.thread, a.wait)))
+                                             a.days, a.limit, a.market, a.thread, a.wait, a.notes)))
     p = sub.add_parser("serve", help="OpenAI-compatible bridge (/v1/chat/completions) plus /api/ask, /api/generate-image|video, /api/listen")
     p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=int(os.environ.get("MUSE_PORT", 8766)))
     p.set_defaults(fn=cmd_serve)
