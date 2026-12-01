@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>muse-cli: a command-line client for your muse.ai agent</title>
+<meta name="description" content="Chat with your personal muse.ai agent from the terminal, and manage side chats, feed, goals, ideas, and sessions. Every command prints JSON." />
+<meta property="og:type" content="website" />
+<meta property="og:title" content="muse-cli" />
+<meta property="og:description" content="Chat with your personal muse.ai agent from the terminal. Every command prints JSON. Ships an agent skill." />
+<meta property="og:image" content="https://muse-cli-web.web.app/hero.webp" />
+<meta property="og:url" content="https://muse-cli-web.web.app/" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:title" content="muse-cli" />
+<meta name="twitter:description" content="Chat with your personal muse.ai agent from the terminal." />
+<meta name="twitter:image" content="https://muse-cli-web.web.app/hero.webp" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect x='8' y='8' width='84' height='84' rx='18' fill='%23141828'/><text x='50' y='68' font-size='52' text-anchor='middle' fill='%234cc38a' font-family='monospace'>&gt;_</text></svg>" />
+<style>
+  :root {
+    --bg: #0a0e14;
+    --panel: #111927;
+    --line: #1e2a3f;
+    --text: #e9eff8;
+    --body: #a7b4c9;
+    --dim: #7a89a3;
+    --accent: #4cc38a;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.6; }
+  a { color: var(--accent); }
+  a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+  .skip { position: absolute; left: -9999px; top: 0; background: var(--accent); color: #04120a; padding: 8px 16px; font-weight: 600; z-index: 10; }
+  .skip:focus { left: 0; }
+
+  .wrap { max-width: 880px; margin: 0 auto; padding: 0 24px; }
+  header { border-bottom: 1px solid var(--line); }
+  header .wrap { display: flex; align-items: center; gap: 24px; padding-top: 16px; padding-bottom: 16px; }
+  .logo { font-family: var(--mono); font-weight: 600; color: var(--text); text-decoration: none; }
+  header nav { margin-left: auto; display: flex; gap: 20px; }
+  header nav a { color: var(--body); text-decoration: none; font-size: 0.92rem; }
+  header nav a:hover { color: var(--text); }
+
+  .intro { padding: 72px 0 40px; }
+  h1 { font-size: clamp(2rem, 5vw, 3rem); line-height: 1.12; letter-spacing: -0.02em; margin-bottom: 16px; text-wrap: balance; }
+  .lede { color: var(--body); font-size: 1.1rem; max-width: 56ch; margin-bottom: 28px; }
+
+  .cmd { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 76px 14px 16px; margin-bottom: 14px; }
+  .cmd code, pre code { font-family: var(--mono); font-size: 0.88rem; color: var(--text); }
+  .cmd code { word-break: break-word; }
+  .cmd .c, pre .c { color: var(--dim); }
+  .copy { position: absolute; top: 50%; right: 10px; transform: translateY(-50%); background: transparent; color: var(--dim); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; font: 0.75rem var(--mono); cursor: pointer; }
+  .copy:hover { color: var(--accent); border-color: var(--accent); }
+  pre .copy { top: 12px; transform: none; }
+  .links { display: flex; gap: 20px; flex-wrap: wrap; font-size: 0.95rem; margin-top: 18px; }
+
+  section { padding: 36px 0; }
+  h2 { font-size: 1.5rem; letter-spacing: -0.01em; margin-bottom: 12px; }
+  section p { color: var(--body); max-width: 64ch; margin-bottom: 14px; }
+  section p code, li code { font-family: var(--mono); font-size: 0.85em; color: var(--text); background: var(--panel); border: 1px solid var(--line); padding: 1px 6px; border-radius: 4px; }
+
+  figure { margin-top: 18px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #070b12; position: relative; }
+  figure video, figure img { display: block; width: 100%; height: auto; }
+  figure video { aspect-ratio: 16 / 9; }
+  figcaption { padding: 10px 16px; border-top: 1px solid var(--line); font-size: 0.82rem; color: var(--dim); }
+  .sound { position: absolute; right: 12px; bottom: 52px; font: 0.78rem var(--mono); background: rgba(7, 11, 18, 0.85); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  .sound:hover { border-color: var(--accent); }
+
+  ul.plain { list-style: none; display: grid; gap: 12px; margin-top: 8px; }
+  ul.plain li { color: var(--body); max-width: 68ch; padding-left: 18px; position: relative; }
+  ul.plain li::before { content: ""; position: absolute; left: 0; top: 0.7em; width: 6px; height: 6px; background: var(--accent); border-radius: 50%; }
+  ul.plain strong { color: var(--text); font-weight: 600; }
+
+  pre { position: relative; background: #070b12; border: 1px solid var(--line); border-radius: 8px; padding: 18px 20px; overflow-x: auto; line-height: 1.9; margin-top: 8px; }
+
+  footer { border-top: 1px solid var(--line); margin-top: 32px; }
+  footer .wrap { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-top: 24px; padding-bottom: 48px; color: var(--dim); font-size: 0.88rem; }
+  footer a { color: var(--body); text-decoration: none; margin-left: 16px; }
+  footer a:first-child { margin-left: 0; }
+  footer a:hover { color: var(--accent); }
+
+  @media (max-width: 600px) {
+    .intro { padding-top: 44px; }
+    header nav a:not(:last-child) { display: none; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header>
+  <div class="wrap">
+    <a class="logo" href="#">muse-cli</a>
+    <nav aria-label="Primary">
+      <a href="#install">Install</a>
+      <a href="#commands">Commands</a>
+      <a href="#skill">Agent skill</a>
+      <a href="https://github.com/nikships/muse-cli">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <div class="intro">
+    <h1>Talk to your muse.ai agent from the terminal.</h1>
+    <p class="lede">muse-cli is an unofficial command-line client for your personal muse.ai agent. Send it messages, tail its events, download files it makes, and manage side chats, feed, goals, ideas, and sessions. Every command except the interactive chat prints JSON.</p>
+    <div class="cmd">
+      <button class="copy" type="button" onclick="copy(this)">copy</button>
+      <code>uv tool install muse-cli <span class="c"># or: pipx install muse-cli</span></code>
+    </div>
+    <p class="links">
+      <a href="https://github.com/nikships/muse-cli">Source on GitHub</a>
+      <a href="https://pypi.org/project/muse-cli/">PyPI</a>
+      <a href="https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md">Protocol notes</a>
+    </p>
+  </div>
+
+  <section aria-labelledby="video-h">
+    <h2 id="video-h">30-second demo</h2>
+    <figure>
+      <video id="promo" src="muse-cli.mp4" poster="muse-cli-poster.jpg" autoplay muted loop playsinline preload="metadata" aria-label="muse-cli in 30 seconds: Claude Code checks goals, updates a plan, and books dinner through your Muse agent"></video>
+      <button class="sound" id="sound" type="button" aria-pressed="false">sound on</button>
+      <figcaption>Claude Code calls muse-cli, which talks to the user's Muse agent.</figcaption>
+    </figure>
+  </section>
+
+  <section id="install" aria-labelledby="install-h">
+    <h2 id="install-h">Install and log in</h2>
+    <p>Install the package, then run a one-time login. <code>auth export</code> copies your existing muse.ai session cookies from Chrome, Brave, Arc, Edge or Chromium on a Mac (log in at muse.ai first, no Node.js needed) into <code>~/.config/muse-cli/cookies.txt</code>. After that, muse-cli talks to muse.ai directly. Access tokens are fetched fresh on every run.</p>
+    <div class="cmd">
+      <button class="copy" type="button" onclick="copy(this)">copy</button>
+      <code>muse-cli auth export &amp;&amp; muse-cli status</code>
+    </div>
+    <p>Python 3.10 or newer. The README has the steps for Linux, Windows, and Safari.</p>
+  </section>
+
+  <section id="commands" aria-labelledby="commands-h">
+    <h2 id="commands-h">Commands</h2>
+    <p>Run <code>muse-cli</code> with no command for an interactive chat. The rest are one-shot and pipe cleanly into <code>jq</code>, cron, or another agent.</p>
+    <pre><button class="copy" type="button" onclick="copy(this)">copy</button><code>muse-cli status                                 <span class="c"># VM, session count, unread, identity</span>
+muse-cli threads                                <span class="c"># main chat and side chats</span>
+muse-cli history --limit 5                      <span class="c"># recent messages</span>
+muse-cli send "summarize my unread" --wait 120  <span class="c"># send, then wait for the reply</span>
+muse-cli watch --timeout 60                     <span class="c"># tail live agent events</span>
+muse-cli feed --limit 5                         <span class="c"># feed units</span>
+muse-cli goals | jq -r '.[].title'              <span class="c"># goal titles</span>
+muse-cli ideas                                  <span class="c"># idea cards</span>
+muse-cli session-start --title "trip planning"  <span class="c"># new side chat</span></code></pre>
+    <p style="margin-top:14px">For anything without a named command, <code>muse-cli raw</code> calls any of the 402 known gateway methods.</p>
+  </section>
+
+  <section id="skill" aria-labelledby="skill-h">
+    <h2 id="skill-h">Agent skill</h2>
+    <p>The package bundles a skill file. Install it with the <a href="https://github.com/nikships/muse-cli#quick-start">installer script</a>, or run <code>muse-cli update --skill</code>, and coding agents can check on and message your Muse agent. In the session below, a Droid worker activates the skill, runs <code>muse-cli status</code> and <code>muse-cli goals</code> (read-only), and reports back.</p>
+    <figure>
+      <img src="demo-agent.png" alt="Droid agent terminal session: activates the muse-cli skill, runs muse-cli status and muse-cli goals, then summarizes the agent name and goals" loading="lazy" />
+      <figcaption>Droid with the muse-cli skill, read-only commands.</figcaption>
+    </figure>
+  </section>
+
+  <section aria-labelledby="notes-h">
+    <h2 id="notes-h">Good to know</h2>
+    <ul class="plain">
+      <li><strong>Unofficial and reverse engineered.</strong> muse-cli speaks the muse.ai gateway protocol: HTTPS auth, then an encrypted Noise-XX WebSocket to your personal VM. The API is unversioned and can change, so the repo documents the protocol and the method table.</li>
+      <li><strong>Your login stays local.</strong> The cookie file is mode 600 and is never printed or sent anywhere except muse.ai.</li>
+      <li><strong>Updates are opt-in.</strong> In a terminal, muse-cli checks PyPI once a day and prints a notice on stderr. Run <code>muse-cli update</code> to upgrade. Set <code>MUSE_NO_UPDATE_CHECK=1</code> to turn the notice off.</li>
+      <li><strong>Write commands act as you.</strong> <code>send</code>, <code>feed-react</code>, <code>idea-exec</code>, and the session commands run inside your agent, so script them with care.</li>
+    </ul>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>MIT licensed. By <a href="https://github.com/nikships">nikships</a>.</span>
+    <span>
+      <a href="https://github.com/nikships/muse-cli">GitHub</a>
+      <a href="https://pypi.org/project/muse-cli/">PyPI</a>
+    </span>
+  </div>
+</footer>
+
+<script>
+function copy(btn) {
+  var code = btn.parentElement.querySelector('code').innerText;
+  navigator.clipboard.writeText(code).then(function () {
+    btn.textContent = 'copied';
+    setTimeout(function () { btn.textContent = 'copy'; }, 1500);
+  });
+}
+var promo = document.getElementById('promo');
+var sound = document.getElementById('sound');
+sound.addEventListener('click', function () {
+  promo.muted = !promo.muted;
+  if (!promo.muted) { promo.currentTime = 0; promo.play(); }
+  sound.textContent = promo.muted ? 'sound on' : 'sound off';
+  sound.setAttribute('aria-pressed', String(!promo.muted));
+});
+if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { promo.removeAttribute('autoplay'); promo.pause(); }
+</script>
+</body>
+</html>

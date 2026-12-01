@@ -1,0 +1,1448 @@
+"""muse-cli: CLI for your personal muse.ai agent. No browser needed after cookie export.
+
+One-time setup:
+  1. Log in at https://muse.ai/ in Chrome, Brave, Arc or Edge.
+  2. muse-cli auth export   # saves session cookies locally (chmod 600)
+On Linux/Windows `auth export` needs agent-browser and Chrome remote debugging
+instead; it prints those steps when something is missing.
+
+Then: muse-cli status | muse-cli threads | muse-cli history | muse-cli send "hello" | ...
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.parse
+
+from . import __version__, browsers
+from .gateway import (Gateway, AuthError, GatewayError, fetch_access_token, fetch_hatch_token,
+                      fetch_session_info, load_cookies)
+from .update import cmd_update, finish_update_check, start_update_check
+
+# MUSE_CLI_CONFIG_DIR moves the login and state, e.g. onto a server's config volume
+CONFIG_DIR = os.environ.get("MUSE_CLI_CONFIG_DIR") or os.path.expanduser("~/.config/muse-cli")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+COOKIES_FILE = os.path.join(CONFIG_DIR, "cookies.txt")
+TOKENS_FILE = os.path.join(CONFIG_DIR, "tokens.json")
+TOKEN_TTL = 15 * 60  # seconds a cached gateway token is tried before refetching
+
+
+def load_config():
+    import secrets
+    cfg = {}
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE) as fh:
+            cfg = json.load(fh)
+    changed = False
+    # Fork releases before 0.4 kept the login in ~/.muse/cookies.txt (Playwright); keep using it until re-exported.
+    legacy = os.path.expanduser("~/.muse/cookies.txt")
+    cfg.setdefault("cookies_file", legacy if not os.path.exists(COOKIES_FILE) and os.path.exists(legacy) else COOKIES_FILE)
+    if "vm_id" not in cfg and os.environ.get("MUSE_VM_ID"):
+        cfg["vm_id"] = os.environ["MUSE_VM_ID"]
+    if "node_id" not in cfg:
+        if os.environ.get("MUSE_NODE_ID"):
+            cfg["node_id"] = os.environ["MUSE_NODE_ID"]
+        else:
+            cfg["node_id"] = secrets.token_hex(8)
+            changed = True
+    if changed:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(CONFIG_FILE, "w") as fh:
+            json.dump(cfg, fh, indent=2)
+    return cfg
+
+
+def connect(cfg):
+    if not os.path.exists(cfg["cookies_file"]):
+        raise AuthError(
+            f"no cookies at {cfg['cookies_file']}. Run `muse-cli auth export` "
+            "after logging in at https://muse.ai/ in your browser, "
+            "and follow the setup steps it prints.")
+    cookies = load_cookies(cfg["cookies_file"])
+    if not cookies.strip():
+        raise AuthError(f"cookies file {cfg['cookies_file']} is empty; run `muse-cli auth export`")
+    # Three HTTPS round trips (session, auth/check, hatch/token) are most of a
+    # connect, about 2.3 s of 2.8 s, and their answers outlive one command.
+    # A stale cached token is refused fast (403 on the WebSocket upgrade), so
+    # anything but a timeout falls back to fetching fresh ones.
+    cached = _cached_tokens(cookies)
+    if cached and cfg.get("vm_id") in (None, cached["vm_id"]):
+        try:
+            return Gateway(cookies, **cached)
+        except TimeoutError:
+            raise
+        except Exception:
+            _drop_tokens()
+    vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
+    access_token = fetch_access_token(cookies)
+    hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
+    gw = Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
+    _save_tokens(cookies, {"vm_id": vm_id, "access_token": access_token, "hatch_token": hatch_token})
+    return gw
+
+
+def _token_key(cookies):
+    return hashlib.sha256(cookies.encode()).hexdigest()
+
+
+def _cached_tokens(cookies):
+    """Tokens from an earlier run with the same cookies, if young enough."""
+    try:
+        with open(TOKENS_FILE) as fh:
+            d = json.load(fh)
+        if d["key"] == _token_key(cookies) and 0 <= time.time() - d["at"] < TOKEN_TTL:
+            return {k: str(d[k]) for k in ("vm_id", "access_token", "hatch_token")}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def _save_tokens(cookies, tokens):
+    # Same protection as cookies.txt: the tokens are a short-lived login.
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        tmp = TOKENS_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # The mode above only applies when the tmp file is created. A tmp
+        # file left behind by a crashed run keeps its old mode, so enforce
+        # it on the open descriptor too.
+        try:
+            os.fchmod(fd, 0o600)
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "w") as fh:
+            json.dump(dict(tokens, key=_token_key(cookies), at=time.time()), fh)
+        os.replace(tmp, TOKENS_FILE)
+    except OSError:
+        pass
+
+
+def _drop_tokens():
+    try:
+        os.remove(TOKENS_FILE)
+    except OSError:
+        pass
+
+
+def out(obj):
+    print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def _parse_browser_doc(stdout):
+    """agent-browser prints a JSON envelope, sometimes after a warning line."""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    blobs = [text]
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line not in blobs:
+            blobs.append(line)
+    for blob in blobs:
+        try:
+            doc = json.loads(blob)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(doc, dict):
+            return doc
+    return None
+
+
+def _interpret_browser(returncode, stdout, stderr, require_json):
+    """Turn one agent-browser invocation into data, or raise RuntimeError.
+
+    `tab <id>` confirms success with a human line (`✓ Title` plus the URL)
+    and exit 0. That is not a failure. A real failure is `success: false`
+    or a non-zero exit.
+    """
+    doc = _parse_browser_doc(stdout) or _parse_browser_doc(stderr)
+    if isinstance(doc, dict) and doc.get("success") is False:
+        raise RuntimeError(str(doc.get("error") or "unknown error")[:400])
+    if isinstance(doc, dict):
+        data = doc.get("data")
+        if isinstance(data, dict):
+            return data
+        if isinstance(data, list):
+            return {"items": data}
+        if "cookies" in doc or "tabs" in doc:
+            return doc
+        return data if isinstance(data, dict) else (doc if doc.get("success") else {})
+    text = (stderr or stdout or "").strip()
+    if returncode == 0 and not require_json:
+        return {}
+    raise RuntimeError(text[:400] or f"exit {returncode}")
+
+
+def _browser_run(argv, require_json=True):
+    """Run agent-browser and return the JSON envelope's data.
+
+    On failure the tool prints {"success": false, "error": ...}. Some versions
+    exit 0 anyway, some exit non-zero; trust the envelope when it is there.
+    """
+    import subprocess
+    # Windows: npm installs agent-browser as a .cmd shim that CreateProcess finds only by its full path
+    argv = [shutil.which(argv[0]) or argv[0], *argv[1:]]
+    r = subprocess.run(argv, capture_output=True, text=True)
+    return _interpret_browser(r.returncode, r.stdout, r.stderr, require_json)
+
+
+def _export_error_kind(err):
+    e = (err or "").lower()
+    if "daemon already running" in e:
+        return "daemon"
+    if ("no running chrome" in e or "remote-debugging" in e
+            or "auto-launch failed" in e or "auto-connect" in e):
+        return "debug"
+    if err == "no muse.ai tab open in Chrome":
+        return "tab"
+    # A page title from agent-browser means Chrome already answered.
+    if "https://muse.ai" in e or e.startswith("✓") or e.startswith("connected to chrome"):
+        return "connected"
+    return "other"
+
+
+def _print_hand_copy():
+    print("Copy the login by hand instead:", file=sys.stderr)
+    print("  1. In Chrome, open https://muse.ai/ and log in.", file=sys.stderr)
+    print("  2. DevTools (F12) → Application → Cookies → https://muse.ai", file=sys.stderr)
+    print("  3. Write one line to ~/.config/muse-cli/cookies.txt", file=sys.stderr)
+    print("       hatch_sess=VALUE; other_name=other_value", file=sys.stderr)
+    print("     hatch_sess is required. Separate cookies with '; '.", file=sys.stderr)
+    print("  4. chmod 600 ~/.config/muse-cli/cookies.txt", file=sys.stderr)
+    print("  5. muse-cli status", file=sys.stderr)
+
+
+def _print_chrome_debug_steps():
+    print("Turn on remote debugging so muse-cli can read the muse.ai cookies.", file=sys.stderr)
+    print("Do this in the Chrome window where you already use muse.ai:", file=sys.stderr)
+    print(file=sys.stderr)
+    print("  1. Open chrome://inspect/#remote-debugging", file=sys.stderr)
+    print("  2. Turn on remote debugging", file=sys.stderr)
+    print('     ("Allow remote debugging for this browser instance").', file=sys.stderr)
+    print("  3. Open https://muse.ai/ and log in. Leave that tab open.", file=sys.stderr)
+    print("  4. Run `muse-cli auth export` again.", file=sys.stderr)
+    print("     If Chrome asks to allow the connection, click Allow.", file=sys.stderr)
+    print("     If this command already failed, run it again after Allow.", file=sys.stderr)
+    print(file=sys.stderr)
+    print("Stay in that same window. A second Chrome started with", file=sys.stderr)
+    print("--remote-debugging-port is another profile and has no muse.ai login.", file=sys.stderr)
+    print(file=sys.stderr)
+    print("Success looks like:", file=sys.stderr)
+    print(f"  saved N muse.ai cookies to {COOKIES_FILE}", file=sys.stderr)
+    print(file=sys.stderr)
+    _print_hand_copy()
+
+
+def _print_need_agent_browser():
+    print("agent-browser is not installed, so muse-cli cannot read Chrome's cookies.", file=sys.stderr)
+    print(file=sys.stderr)
+    print("  1. Install Node.js LTS if `node --version` fails: https://nodejs.org", file=sys.stderr)
+    print("  2. Open a new terminal, then:", file=sys.stderr)
+    print("       npm i -g agent-browser", file=sys.stderr)
+    print("       agent-browser --version", file=sys.stderr)
+    print("  3. Run `muse-cli auth export` again and follow the Chrome steps it prints.", file=sys.stderr)
+    print(file=sys.stderr)
+    _print_hand_copy()
+
+
+def _print_export_failure(err):
+    kind = _export_error_kind(err)
+    print("cookie export failed.", file=sys.stderr)
+    if kind == "daemon":
+        print("agent-browser is still running from an earlier attempt. Close it, then retry:", file=sys.stderr)
+        print("  agent-browser close", file=sys.stderr)
+        print("  muse-cli auth export", file=sys.stderr)
+        print(file=sys.stderr)
+        _print_chrome_debug_steps()
+        return
+    if kind == "debug":
+        _print_chrome_debug_steps()
+        return
+    if kind == "tab":
+        print("Chrome is connected, but no muse.ai tab is open.", file=sys.stderr)
+        print("Open https://muse.ai/, log in, leave that tab open, and run", file=sys.stderr)
+        print("`muse-cli auth export` again.", file=sys.stderr)
+        return
+    if kind == "connected":
+        print("Chrome is connected and the muse.ai tab is open.", file=sys.stderr)
+        print("Remote debugging is already on. The cookie read did not come back.", file=sys.stderr)
+        print("Run `muse-cli auth export` again. If Chrome asks, click Allow.", file=sys.stderr)
+        print(file=sys.stderr)
+        _print_hand_copy()
+        return
+    print(err, file=sys.stderr)
+    print(file=sys.stderr)
+    print("Check both of these, then run `muse-cli auth export` again:", file=sys.stderr)
+    print("  - chrome://inspect/#remote-debugging has remote debugging on", file=sys.stderr)
+    print("  - https://muse.ai/ is open in that same Chrome and you are logged in", file=sys.stderr)
+    print(file=sys.stderr)
+    _print_hand_copy()
+
+
+def _browser_cookies():
+    """Read muse.ai cookies from the user's Chrome via agent-browser.
+
+    Auto-connect attaches to the real profile. A fresh browser has no login,
+    so this never falls back to launching one.
+    """
+    base = ["agent-browser", "--headed", "--auto-connect"]
+    last_err = "unknown error"
+    for attempt in range(3):
+        try:
+            # Cookies follow the active tab: focus a muse.ai tab first,
+            # else the export comes back empty even when logged in.
+            data = _browser_run(base + ["tab", "list", "--json"])
+            tabs = data.get("tabs", []) if isinstance(data, dict) else []
+            muse_tabs = [t for t in tabs
+                         if isinstance(t, dict) and "muse.ai" in (t.get("url") or "")
+                         and (t.get("id") or t.get("tabId"))]
+            if not muse_tabs:
+                return None, "no muse.ai tab open in Chrome"
+            tab_id = (muse_tabs[0].get("id") or muse_tabs[0].get("tabId")
+                      or muse_tabs[0].get("targetId"))
+            # Switching tabs prints a human confirmation unless --json is set.
+            # Exit 0 is success either way; the cookies read is the next call.
+            _browser_run(base + ["tab", tab_id, "--json"], require_json=False)
+            data = _browser_run(base + ["cookies", "get", "--json"])
+            raw = []
+            if isinstance(data, list):
+                raw = data
+            elif isinstance(data, dict):
+                for key in ("cookies", "items"):
+                    if isinstance(data.get(key), list):
+                        raw = data[key]
+                        break
+            jar = [c for c in raw if isinstance(c, dict) and "muse.ai" in (c.get("domain") or c.get("url") or "")]
+            return jar, None
+        except RuntimeError as e:
+            last_err = str(e)
+            # Missing debug port and a stuck daemon will not change on retry.
+            if _export_error_kind(last_err) in ("debug", "daemon") or attempt == 2:
+                return None, last_err
+            time.sleep(2)
+    return None, last_err
+
+
+def _print_need_browser_login(err):
+    print(f"Could not read a muse.ai login from your browser: {err}", file=sys.stderr)
+    print(file=sys.stderr)
+    if browsers.supported():
+        print("Log in at https://muse.ai/ in Firefox, Chrome, Brave, Arc or Edge, then run", file=sys.stderr)
+        print("`muse-cli auth export` again. macOS may ask to let `security` use", file=sys.stderr)
+        print("the browser's Safe Storage key; click Allow.", file=sys.stderr)
+    else:
+        print("Log in at https://muse.ai/ in Firefox, then run `muse-cli auth export` again.",
+              file=sys.stderr)
+        print("Firefox can stay open, and nothing else needs installing.", file=sys.stderr)
+    print(file=sys.stderr)
+    _print_hand_copy()
+
+
+def cmd_auth_export(args):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    choice = getattr(args, "browser", None) or "auto"
+    jar, source = None, "Chrome"
+    if choice != "agent-browser":
+        print("Reading muse.ai cookies from your browser...", file=sys.stderr)
+        try:
+            jar, source = browsers.read_cookies(choice)
+        except browsers.BrowserCookieError as e:
+            if choice != "auto":
+                print(f"cookie export failed: {e}", file=sys.stderr)
+                sys.exit(1)
+            if shutil.which("agent-browser") is None:
+                _print_need_browser_login(e)
+                sys.exit(1)
+            print(f"({e}; trying agent-browser)", file=sys.stderr)
+    if jar is None:
+        if shutil.which("agent-browser") is None:
+            _print_need_agent_browser()
+            sys.exit(1)
+        print("Reading muse.ai cookies from Chrome...", file=sys.stderr)
+        jar, err = _browser_cookies()
+        if jar is None:
+            _print_export_failure(err)
+            sys.exit(1)
+    # Never clobber a working login with an empty or logged-out jar.
+    now = time.time()
+    if not any(c["name"] == "hatch_sess" and c.get("value")
+               and (float(c.get("expires") or 0) <= 0 or float(c["expires"]) > now)
+               for c in jar):
+        print(f"{source} answered, but the cookies do not include a valid hatch_sess "
+              "(non-empty and unexpired).", file=sys.stderr)
+        print("That cookie is set only after you log in at https://muse.ai/.", file=sys.stderr)
+        print("Log in, leave the muse.ai tab open, and run `muse-cli auth export` again.",
+              file=sys.stderr)
+        print(f"Left {COOKIES_FILE} unchanged.", file=sys.stderr)
+        sys.exit(1)
+    lines = ["# Netscape HTTP Cookie File"]
+    for c in jar:
+        dom = c["domain"]
+        lines.append("\t".join([
+            dom, "TRUE" if dom.startswith(".") else "FALSE", c.get("path", "/"),
+            "TRUE" if c.get("secure") else "FALSE",
+            str(int(c.get("expires", 0) or 0)), c["name"], c["value"],
+        ]))
+    if os.path.exists(COOKIES_FILE):
+        os.replace(COOKIES_FILE, COOKIES_FILE + ".bak")
+    # Create the file at 0600 so the cookies are never readable by others,
+    # not even between the write and a later chmod.
+    fd = os.open(COOKIES_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    print(f"saved {len(jar)} muse.ai cookies to {COOKIES_FILE}"
+          + (f" (from {source})" if source != "Chrome" else ""))
+
+
+def cmd_status(_args):
+    gw = connect(load_config())
+    try:
+        sess = gw.call_json("sessions.list")
+        unread = gw.call_json("chat.unread_count")
+        ident = gw.call_json("identity")
+        out({"vm_id": gw.vm_id, "sessions": len(sess.get("sessions", [])),
+             "unread": unread, "identity": ident})
+    finally:
+        gw.close()
+
+
+def cmd_threads(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("sessions.list")
+        rows = [{
+            "session_id": s.get("session_id"),
+            "title": s.get("title"),
+            "thread": s.get("is_thread"),
+            "pinned": s.get("pinned"),
+            "archived": s.get("archived"),
+            "updated": time.strftime("%Y-%m-%d %H:%M", time.localtime(s.get("updated_at_ms", 0) / 1000)),
+        } for s in d.get("sessions", [])]
+        if args.archived is False:
+            rows = [r for r in rows if not r["archived"]]
+        out(rows)
+    finally:
+        gw.close()
+
+
+def fmt_event(e):
+    p = e.get("payload", {}) if isinstance(e.get("payload"), dict) else {}
+    role = p.get("role") or e.get("event_name")
+    text = p.get("display_text") or p.get("content") or ""
+    return {"seq": e.get("seq"), "role": role,
+            "message_id": p.get("message_id") or e.get("message_id"),
+            "text": text}
+
+
+def cmd_history(args):
+    gw = connect(load_config())
+    try:
+        params = {"limit": args.limit}
+        if args.thread:
+            params["session_id"] = args.thread
+        d = gw.call_json("chat.history", body=params)
+        events = d.get("chat_events", [])
+        if args.download:
+            res = []
+            for e in events:
+                for r in event_resources(e):
+                    if r["path"] not in [x["path"] for x in res]:
+                        res.append(r)
+            d["downloads"] = save_resources(gw, res, args.download)
+            if not args.raw:
+                rows = [fmt_event(e) for e in events if (e.get("payload", {}) or {}).get("display_text")
+                        or (e.get("payload", {}) or {}).get("content")]
+                out({"messages": rows, "downloads": d["downloads"]})
+                return
+        if args.raw:
+            out(d)
+            return
+        out([fmt_event(e) for e in events if (e.get("payload", {}) or {}).get("display_text")
+             or (e.get("payload", {}) or {}).get("content")])
+    finally:
+        gw.close()
+
+
+# -- files the agent produced -------------------------------------------------
+# Assistant messages carry media as payload.data.{videos,images,...}[]
+# entries ({path: "sandbox://workspace/...", mime, byte_len, variants:
+# {original: "https://<vm>.metaaivm.com/media/raw/..."}}), and as
+# sandbox:// links in fallback_text.
+_SANDBOX_RE = re.compile(r"sandbox://[^\s)\]\"'>]+")
+
+
+def event_resources(ev):
+    """List the downloadable files referenced by one history event."""
+    p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
+    found = {}
+
+    def add(item, kind):
+        if isinstance(item, str):
+            item = {"path": item}
+        if not isinstance(item, dict):
+            return
+        path = item.get("path") or (item.get("variants") or {}).get("original")
+        if not path or not (path.startswith("sandbox://") or "/media/raw/" in path):
+            return
+        if item.get("missing"):
+            return
+        r = found.setdefault(path, {"path": path})
+        r.setdefault("kind", kind)
+        for k in ("mime", "byte_len", "label", "variants"):
+            if item.get(k) is not None:
+                r[k] = item[k]
+
+    data = p.get("data") if isinstance(p.get("data"), dict) else {}
+    for key, val in data.items():
+        if isinstance(val, list):
+            for item in val:
+                add(item, key.rstrip("s"))
+        elif isinstance(val, dict) and val.get("path"):
+            add(val, key)
+    for src in (ev.get("resources"), p.get("resources")):
+        for item in src or []:
+            add(item, "resource")
+    for text in (p.get("fallback_text"), data.get("fallback_text"),
+                 p.get("display_text"), p.get("content")):
+        if isinstance(text, str):
+            for m in _SANDBOX_RE.findall(text):
+                add(m, "link")
+    return list(found.values())
+
+
+def _local_name(path, directory):
+    name = os.path.basename(urllib.parse.unquote(path.split("?", 1)[0]).rstrip("/"))
+    if name in ("", ".", ".."):
+        name = "download"
+    return os.path.join(directory, name)
+
+
+def save_resources(gw, resources, directory, overwrite=False):
+    """Download each resource into directory; return one result row each."""
+    os.makedirs(directory, exist_ok=True)
+    rows = []
+    for r in resources:
+        dest = _local_name(r["path"], directory)
+        row = {"path": r["path"], "file": os.path.abspath(dest)}
+        if os.path.exists(dest) and not overwrite:
+            row.update(skipped="exists", bytes=os.path.getsize(dest))
+            rows.append(row)
+            continue
+        try:
+            data = gw.download_file(r)
+        except (GatewayError, TimeoutError, ValueError) as e:
+            row["error"] = str(e)
+            rows.append(row)
+            continue
+        tmp = dest + ".part"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, dest)
+        row["bytes"] = len(data)
+        if r.get("byte_len") and r["byte_len"] != len(data):
+            row["warning"] = f"expected {r['byte_len']} bytes"
+        rows.append(row)
+    return rows
+
+
+def _history_events(gw, thread, limit):
+    params = {"limit": limit}
+    if thread:
+        params["session_id"] = thread
+    return gw.call_json("chat.history", body=params).get("chat_events", [])
+
+
+def file_rows(events):
+    rows = []
+    for ev in events:
+        p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
+        for r in event_resources(ev):
+            rows.append({"seq": ev.get("seq"),
+                         "message_id": p.get("message_id") or ev.get("message_id"), **r})
+    return rows
+
+
+def cmd_files(args):
+    gw = connect(load_config())
+    try:
+        out(file_rows(_history_events(gw, args.thread, args.limit)))
+    finally:
+        gw.close()
+
+
+def cmd_download(args):
+    gw = connect(load_config())
+    try:
+        ref = args.ref
+        if ref.startswith("sandbox://") or "/media/raw/" in ref:
+            resources = [{"path": ref}]
+        else:
+            # A message id or history seq: collect that message's files.
+            resources = []
+            for ev in _history_events(gw, args.thread, args.limit):
+                p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
+                ids = {str(ev.get("seq")), str(p.get("message_id") or ""),
+                       str(ev.get("message_id") or ""), str(p.get("id") or "")}
+                if ref in ids:
+                    for r in event_resources(ev):
+                        if r["path"] not in [x["path"] for x in resources]:
+                            resources.append(r)
+            if not resources:
+                print(f"no files found for '{ref}' in the last {args.limit} messages"
+                      + (f" of thread {args.thread}" if args.thread else " of the main chat")
+                      + " (try --thread / --limit)", file=sys.stderr)
+                sys.exit(1)
+        rows = save_resources(gw, resources, args.output, overwrite=args.force)
+        out(rows)
+        if any("error" in r for r in rows):
+            sys.exit(3)
+    finally:
+        gw.close()
+
+
+def is_reply(ev, baseline):
+    """True for a genuine assistant reply (not a proactive push).
+
+    In history, genuine replies are message.assistant events with an empty
+    reply_to_message_id; proactive pushes (Telegram drafts, background task
+    updates) are self-referential there.
+    """
+    if ev.get("event_name") != "message.assistant":
+        return False
+    if (ev.get("seq") or 0) <= baseline:
+        return False
+    p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
+    if (ev.get("reply_to_message_id") or p.get("reply_to_message_id")):
+        return False
+    if not (p.get("display_text") or p.get("content")):
+        return False
+    # A reply still being written has no status yet (and display_text_ready
+    # is already true), so its text is cut short; wait for "completed".
+    if not p.get("status"):
+        return False
+    return True
+
+
+# How often a waiting send re-reads history. A history read is one small
+# unary call; at 4 s a finished reply sat unshown for up to 4 s.
+POLL = 1
+
+# With --download, how long the thread must stay quiet after the reply before
+# send collects files. Generated media arrives as separate events well after
+# the text (an image took ~20 s), so a short fixed sleep missed it.
+SETTLE = 15
+
+
+def cmd_send(args):
+    cfg = load_config()
+    gw = connect(cfg)
+    try:
+        out(send_message(gw, cfg, args.text, args.thread, args.wait, args.download))
+    finally:
+        gw.close()
+
+
+def send_message(gw, cfg, text, thread=None, wait=90, download=None, accept=is_reply):
+    """Send text, wait up to `wait` s for the first event `accept(ev, baseline)` takes; the result dict.
+
+    `accept` defaults to a genuine reply; the fork's `listen` passes one that also needs a parseable answer.
+    """
+    params = {"items": [{"type": "text", "text": text}],
+              "node_id": cfg["node_id"], "capabilities": {}}
+    if thread:
+        params["session_id"] = thread
+    # chat.history without session_id reads the main chat; with it, the
+    # thread. Either way the scope matches where the reply will land.
+    scope = {"session_id": thread} if thread else {}
+    h = gw.call_json("chat.history", body={"limit": 1, **scope})
+    baseline = max((e.get("seq") or 0 for e in h.get("chat_events", [])), default=0)
+    stream_sid = gw._open("chat.stream", body=params)
+    if not wait:
+        return {"sent": True, "stream": stream_sid,
+                "note": "fire-and-forget; check `muse-cli history` for the reply"}
+
+    # The reply is picked up by polling history, not by watching the
+    # live stream: threaded replies never arrive as live events, live
+    # chat events use delta.* shapes (not message.*), and only the
+    # history shape carries the reply_to discriminator that tells
+    # genuine replies apart from proactive pushes. Sequential unary
+    # calls also mean a single frame consumer: no Noise races, ever.
+    reply, deadline = None, time.time() + wait
+    while time.time() < deadline and reply is None:
+        try:
+            h = gw.call_json("chat.history", body={"limit": 10, **scope})
+        except (GatewayError, TimeoutError):
+            time.sleep(POLL)
+            continue
+        evs = sorted(h.get("chat_events", []), key=lambda e: e.get("seq", 0))
+        for ev in evs:
+            if accept(ev, baseline):
+                reply = fmt_event(ev)
+                break
+        if reply is None:
+            time.sleep(POLL)
+    result = {"sent": True, "stream": stream_sid}
+    if reply and download:
+        # Media often lands as separate presentation events after the
+        # text reply; wait for the thread to go quiet, then save every
+        # file newer than the baseline.
+        last_seq, quiet_since, settled = reply["seq"] or 0, time.time(), False
+        while time.time() < deadline:
+            if time.time() - quiet_since >= SETTLE:
+                settled = True
+                break
+            time.sleep(POLL)
+            try:
+                h = gw.call_json("chat.history", body={"limit": 20, **scope})
+            except (GatewayError, TimeoutError):
+                continue
+            except AuthError:
+                break
+            seq = max([e.get("seq") or 0 for e in h.get("chat_events", [])] or [0])
+            if seq > last_seq:
+                last_seq, quiet_since = seq, time.time()
+        if not settled:
+            result["download_note"] = ("stopped waiting before the thread went quiet; "
+                                       "files may be missing, check `muse-cli history --download`")
+        try:
+            h = gw.call_json("chat.history", body={"limit": 20, **scope})
+            res = []
+            for ev in h.get("chat_events", []):
+                if (ev.get("seq") or 0) > baseline:
+                    for r in event_resources(ev):
+                        if r["path"] not in [x["path"] for x in res]:
+                            res.append(r)
+            result["downloads"] = save_resources(gw, res, download)
+        except (AuthError, GatewayError, TimeoutError) as e:
+            result["download_error"] = str(e)
+    if reply:
+        result["reply"] = reply
+    else:
+        result["note"] = f"no assistant reply within {wait}s; check `muse-cli history`"
+    return result
+
+
+def _print_watch_row(line, show_all):
+    try:
+        ev = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    et = ev.get("event", ev.get("type"))
+    if et in ("agent.status",) and not show_all:
+        return
+    p = ev.get("payload", {}) if isinstance(ev.get("payload"), dict) else {}
+    row = {"event": et, "seq": ev.get("seq")}
+    for k in ("display_text", "content", "text", "activity_text", "status"):
+        if p.get(k):
+            row[k] = str(p[k])[:300]
+    print(json.dumps(row, ensure_ascii=False), flush=True)
+
+
+def cmd_watch(args):
+    gw = connect(load_config())
+    try:
+        # Subscribe the way the web client does: capabilities as a list, and
+        # a thread's own session id when watching a side chat.
+        body = {"capabilities": ["chat_cancel", "delta_stream"]}
+        if args.thread:
+            body["session_id"] = args.thread
+        # Rows print as each event arrives, not after the stream ends.
+        gw.subscribe_raw("chat.subscribe", body=body, max_records=args.n,
+                         idle_timeout=args.timeout, overall_timeout=args.timeout,
+                         on_record=lambda line: _print_watch_row(line, args.all))
+    finally:
+        gw.close()
+
+
+def feed_units(d):
+    for day in d.get("days", []):
+        for ed in day.get("editions", []):
+            for u in ed.get("units", []):
+                yield day, ed, u
+
+
+def feed_row(day, ed, u):
+    return {"id": u.get("unit_id"), "title": u.get("title"),
+            "date": day.get("local_date"), "edition": ed.get("kind")}
+
+
+def cmd_feed(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("feed.list", query={"limit": args.limit} if args.limit else None)
+        if args.raw:
+            out(d); return
+        rows = [feed_row(day, ed, u) for day, ed, u in feed_units(d)]
+        out(rows[:args.limit] if args.limit else rows)
+    finally:
+        gw.close()
+
+
+def cmd_feed_status(_args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("feed.status"))
+    finally:
+        gw.close()
+
+
+def cmd_feed_react(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("feed.unit.reaction", path_params={"unit_id": args.unit},
+                         body={"reaction": args.reaction}))
+    finally:
+        gw.close()
+
+
+def cmd_feed_prompt(_args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("feed.prompt.get"))
+    finally:
+        gw.close()
+
+
+def goal_row(g):
+    return {"id": g.get("id") or g.get("goal_id"), "title": g.get("title"),
+            "status": g.get("status"), "subtitle": g.get("subtitle")}
+
+
+def cmd_goals(_args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("goals.list")
+        out([goal_row(g) for g in d.get("goals", [])])
+    finally:
+        gw.close()
+
+
+def cmd_goal(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("goals.get", path_params={"id": args.id}))
+    finally:
+        gw.close()
+
+
+def idea_cards(d):
+    for s in d.get("sections", []):
+        for c in s.get("cards", s.get("ideas", [])):
+            yield s, c
+
+
+def idea_row(s, c):
+    return {"id": c.get("id") or c.get("ideaCardId"),
+            "title": c.get("title"), "section": s.get("title")}
+
+
+def cmd_ideas(_args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("api.idea-cards.list")
+        out([idea_row(s, c) for s, c in idea_cards(d)])
+    finally:
+        gw.close()
+
+
+def cmd_idea(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("api.idea-cards.detail", path_params={"ideaCardId": args.id}))
+    finally:
+        gw.close()
+
+
+def cmd_idea_exec(args):
+    gw = connect(load_config())
+    try:
+        body = {"ideaCardId": args.id, "mode": "full"}
+        if args.thread:
+            body["session_id"] = args.thread
+        out(gw.call_json("api.idea-cards.execute", path_params={"ideaCardId": args.id}, body=body))
+    finally:
+        gw.close()
+
+
+def _when(ts):
+    """Local 'YYYY-MM-DD HH:MM' for a unix time in seconds or milliseconds."""
+    if not isinstance(ts, (int, float)) or ts <= 0:
+        return None
+    if ts > 1e11:
+        ts = ts / 1000
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def task_row(s):
+    return {"id": s.get("id"), "title": s.get("title"), "mode": s.get("mode"),
+            "enabled": s.get("enabled"), "schedule": s.get("schedule_key"),
+            "next_run": _when(s.get("next_run_at_utc")), "timezone": s.get("timezone")}
+
+
+def task_run_row(r):
+    return {"run_id": r.get("run_id"), "job_id": r.get("job_id"), "status": r.get("status"),
+            "trigger": r.get("trigger_reason"), "scheduled": _when(r.get("scheduled_for_utc")),
+            "summary": r.get("result_summary"), "error": r.get("error_text")}
+
+
+def cmd_tasks(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("tasks.list")
+        if args.raw:
+            out(d); return
+        out([task_row(s) for s in d.get("schedules", [])])
+    finally:
+        gw.close()
+
+
+def cmd_task_runs(args):
+    gw = connect(load_config())
+    try:
+        body = {"limit": args.limit}
+        if args.job:
+            body["job_id"] = args.job
+        d = gw.call_json("tasks.runs", body=body)
+        if args.raw:
+            out(d); return
+        out([task_run_row(r) for r in d.get("runs", [])])
+    finally:
+        gw.close()
+
+
+def cmd_task_run(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("tasks.run", path_params={"job_id": args.id}, body={"job_id": args.id}))
+    finally:
+        gw.close()
+
+
+def cmd_voices(args):
+    gw = connect(load_config())
+    try:
+        query = {"source": "library", "limit": args.limit, "offset": args.offset}
+        if args.search:
+            query["query"] = args.search
+        for key in ("gender", "accent", "tone"):
+            if getattr(args, key):
+                query[key] = [getattr(args, key)]
+        d = gw.call_json("voice.catalog", query=query)
+        if args.raw:
+            out(d); return
+        out({"total": d.get("total"), "offset": d.get("offset"), "current": d.get("current"),
+             "voices": [{"id": v.get("id"), "name": v.get("name"),
+                         "description": v.get("description"), "selected": v.get("is_selected")}
+                        for v in d.get("voices", [])]})
+    finally:
+        gw.close()
+
+
+def cmd_voice(_args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("voice.active_voice"))
+    finally:
+        gw.close()
+
+
+def _email_message(m):
+    who = m.get("header_from")
+    if m.get("header_from_name") and who:
+        who = f"{m['header_from_name']} <{who}>"
+    return {"id": m.get("id"), "thread_id": m.get("thread_id"), "direction": m.get("direction"),
+            "from": who, "to": m.get("header_to"), "cc": m.get("header_cc"),
+            "subject": m.get("subject"), "date": _when(m.get("created_at")),
+            "text": m.get("text_body") or m.get("extracted_text") or m.get("preview") or "",
+            "authentication": (m.get("sender_authentication") or {}).get("verdict"),
+            "attachments": [{"index": a.get("index", i), "filename": a.get("filename"),
+                             "mime": a.get("mime_type"), "size": a.get("size")}
+                            for i, a in enumerate(m.get("attachments") or [])
+                            if isinstance(a, dict)]}
+
+
+def email_thread_row(t):
+    last = t.get("last_message") or {}
+    return {"id": t.get("id"), "subject": t.get("subject"),
+            "messages": t.get("message_count"), "participants": t.get("participants"),
+            "last_from": last.get("header_from"), "last_date": _when(last.get("created_at")),
+            "preview": last.get("preview")}
+
+
+def cmd_email(args):
+    gw = connect(load_config())
+    try:
+        mailbox = gw.call_json("email.mailbox.get")
+        d = gw.call_json("email.threads.list", body={"cursor": args.cursor} if args.cursor else {})
+        if args.raw:
+            out({"mailbox": mailbox, "threads": d}); return
+        rows = [email_thread_row(t) for t in d.get("data", [])]
+        out({"mailbox": mailbox, "threads": rows,
+             "next_cursor": ((d.get("paging") or {}).get("cursors") or {}).get("after")})
+    finally:
+        gw.close()
+
+
+def cmd_email_thread(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("email.threads.get", path_params={"thread_id": args.id})
+        if args.raw:
+            out(d); return
+        out([_email_message(m) for m in d.get("messages", []) if isinstance(m, dict)])
+    finally:
+        gw.close()
+
+
+def cmd_email_message(args):
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("email.messages.get", path_params={"message_id": args.id})
+        out(d if args.raw else _email_message(d.get("message", d)))
+    finally:
+        gw.close()
+
+
+def cmd_email_attachment(args):
+    import base64
+    gw = connect(load_config())
+    try:
+        d = gw.call_json("email.attachment.get",
+                         path_params={"message_id": args.message, "index": args.index})
+    finally:
+        gw.close()
+    if not d.get("content_base64"):
+        raise GatewayError(-1, "attachment response carried no content")
+    meta = d.get("metadata") or {}
+    name = meta.get("filename") or d.get("filename") or f"attachment-{args.index}"
+    dest = _local_name(name, args.output)
+    if os.path.exists(dest) and not args.force:
+        out({"file": os.path.abspath(dest), "skipped": "exists"}); return
+    data = base64.b64decode(d["content_base64"])
+    os.makedirs(args.output, exist_ok=True)
+    with open(dest, "wb") as fh:
+        fh.write(data)
+    out({"file": os.path.abspath(dest), "bytes": len(data),
+         "mime": meta.get("mime_type") or d.get("mime_type")})
+
+
+def cmd_peers(args):
+    gw = connect(load_config())
+    try:
+        st = gw.call_json("peers.status")
+        if args.raw:
+            out(st); return
+        res = {"muse_id": (st.get("identity") or {}).get("muse_id"),
+               "supported": st.get("supported"), "availability": st.get("availability"),
+               "features": sorted(k for k, v in (st.get("features") or {}).items() if v)}
+        if st.get("availability") == "disabled":
+            res["note"] = "Trusted Network (peer connections) is turned off for this agent"
+        else:
+            try:
+                res["peers"] = gw.call_json("peers.list", body={"limit": args.limit})
+            except GatewayError as e:
+                res["peers_error"] = str(e)
+        out(res)
+    finally:
+        gw.close()
+
+
+_FILENAME_RE = re.compile(r"filename\*?\s*=\s*(?:UTF-8'[^']*')?\"?([^\";]+)", re.I)
+
+
+def _export_name(headers):
+    m = _FILENAME_RE.search(headers.get("content-disposition", ""))
+    name = os.path.basename(urllib.parse.unquote(m.group(1)).strip()) if m else ""
+    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name).strip(". ") or "Agent Data.zip"
+    return name if name.lower().endswith(".zip") else name + ".zip"
+
+
+def cmd_export_data(args):
+    target = args.output
+    to_dir = os.path.isdir(target) or target.endswith(("/", os.sep))
+    if not to_dir and os.path.exists(target) and not args.force:
+        print(f"{target} exists; pass -f to overwrite", file=sys.stderr)
+        sys.exit(2)
+    directory = target if to_dir else (os.path.dirname(target) or ".")
+    os.makedirs(directory, exist_ok=True)
+    part = os.path.join(directory, ".muse-cli-export.part")
+    show = sys.stderr.isatty()
+    last = [0.0]
+
+    def progress(n):
+        if show and time.time() - last[0] > 0.5:
+            last[0] = time.time()
+            print(f"\rdownloaded {n / 1e6:.1f} MB", end="", file=sys.stderr, flush=True)
+
+    print("Preparing your data export; large agents can take a few minutes...", file=sys.stderr)
+    gw = connect(load_config())
+    try:
+        with open(part, "wb") as fh:
+            headers = gw.request_to(fh, "dyi.export", timeout=args.timeout, on_progress=progress)
+    except BaseException:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
+    finally:
+        gw.close()
+        if show:
+            print(file=sys.stderr)
+    size = os.path.getsize(part)
+    ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    expected = headers.get("content-length")
+    if ctype != "application/zip" or (expected and expected.isdigit() and int(expected) != size):
+        os.remove(part)
+        raise GatewayError(-1, f"data export was not a complete ZIP (content-type {ctype!r}, "
+                               f"{size} of {expected or '?'} bytes)")
+    dest = os.path.join(directory, _export_name(headers)) if to_dir else target
+    if os.path.exists(dest) and not args.force:
+        stem, ext = os.path.splitext(dest)
+        dest = f"{stem} {time.strftime('%Y%m%d-%H%M%S')}{ext}"
+    os.replace(part, dest)
+    out({"file": os.path.abspath(dest), "bytes": size})
+
+def cmd_unread(_args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("chat.unread_count"))
+    finally:
+        gw.close()
+
+
+def cmd_seen(args):
+    gw = connect(load_config())
+    try:
+        out(gw.call_json("chat.mark_seen", path_params={"thread_id": args.thread}))
+    finally:
+        gw.close()
+
+
+def start_session(gw, title=None):
+    res = gw.call_json("session.start",
+                       body={"method": "/api/session/start",
+                             "params": {"origin": "fresh", "lifecycle": "persistent"}})
+    # The server ignores a title on start, so name the chat afterwards.
+    sid = res.get("session_id") or res.get("id")
+    if title and sid:
+        # The chat already exists, so a failed rename must not hide its id.
+        try:
+            gw.call_json("session.rename", body={"session_id": sid, "title": title})
+            res["title"] = title
+        except (GatewayError, TimeoutError) as e:
+            res["title_error"] = str(e)
+            print(f"could not set the chat title: {e}", file=sys.stderr)
+    return res
+
+
+def cmd_session_start(args):
+    gw = connect(load_config())
+    try:
+        out(start_session(gw, args.title))
+    finally:
+        gw.close()
+
+
+def session_op(gw, kind, session_id, title=None):
+    if kind == "rename":
+        body = {"session_id": session_id, "title": title}
+    else:
+        body = {"method": f"/api/session/{kind}", "session_id": session_id}
+    return gw.call_json(f"session.{kind}", body=body)
+
+
+def cmd_session_op(kind):
+    def run(args):
+        gw = connect(load_config())
+        try:
+            out(session_op(gw, kind, args.id, getattr(args, "title", None)))
+        finally:
+            gw.close()
+    return run
+
+
+def cmd_wake(_args):
+    cfg = load_config()
+    from .gateway import _hatch_headers, fetch_access_token, fetch_session_info
+    from curl_cffi import requests as rq
+    cookies = load_cookies(cfg["cookies_file"])
+    at = fetch_access_token(cookies)
+    vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
+    resp = rq.post("https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, at),
+                   json={"vm_id": vm_id, "retry_count": 0},
+                   impersonate="chrome", timeout=15)
+    out({"status": resp.status_code, "body": resp.json() if resp.text else None})
+
+
+def cmd_raw(args):
+    from .gateway import ROUTES
+    if args.method not in ROUTES:
+        print(f"unknown method '{args.method}' (see routes.json for the {len(ROUTES)} known methods)",
+              file=sys.stderr)
+        sys.exit(2)
+    try:
+        body = json.loads(args.body) if args.body else None
+    except json.JSONDecodeError as e:
+        print(f"invalid --body JSON: {e}", file=sys.stderr)
+        sys.exit(2)
+    pp = {}
+    for kv in (args.param or []):
+        if "=" not in kv:
+            print(f"bad --param '{kv}': expected k=v", file=sys.stderr)
+            sys.exit(2)
+        k, v = kv.split("=", 1)
+        pp[k] = v
+    gw = connect(load_config())
+    try:
+        data = gw.request(args.method, path_params=pp or None, body=body,
+                          query=None, timeout=args.timeout)
+        try:
+            out(json.loads(data) if data else {})
+        except json.JSONDecodeError:
+            print(data.decode("utf-8", "replace"))
+    finally:
+        gw.close()
+
+
+def _chat(args):
+    from .chat import cmd_chat
+    cmd_chat(args)
+
+
+def cmd_tui(args):
+    from . import tui
+    demo = getattr(args, "demo", False) or os.environ.get("MUSE_CLI_DEMO") == "1"
+    code = tui.launch(args, demo=demo, bun=getattr(args, "bun", None),
+                      ask=getattr(args, "ask", True))
+    if code:
+        sys.exit(code)
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="muse-cli", description="CLI for your personal muse.ai agent")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("auth", help="auth helpers"); a = p.add_subparsers(dest="op", required=True)
+    export_help = (
+        "Copy your muse.ai login out of your browser into\n"
+        "~/.config/muse-cli/cookies.txt (mode 600).\n"
+        "\n"
+        "Easiest on every system: log in at https://muse.ai/ in Firefox, then run\n"
+        "this command. Nothing else needs installing, and Firefox can stay open.\n"
+        "\n"
+        "On macOS it also reads Chrome, Brave, Arc, Edge or Chromium directly\n"
+        "(tried before Firefox). macOS asks once to let `security` use the\n"
+        "browser's Safe Storage key; click Allow. No Node.js or debugging port\n"
+        "is needed, and the browser can be closed.\n"
+        "Unreadable profiles are skipped if another has a usable login.\n"
+        "Subdomain-only cookies are not exported.\n"
+        "Empty or expired login cookies never replace a saved login.\n"
+        "\n"
+        "Without a Firefox login (and on macOS no Chromium one), or with\n"
+        "--browser agent-browser, it reads Google Chrome through\n"
+        "agent-browser. Chrome shares those cookies only after remote debugging is on.\n"
+        "In the Chrome window you already use for muse.ai:\n"
+        "\n"
+        "  1. Open chrome://inspect/#remote-debugging\n"
+        "  2. Turn on remote debugging\n"
+        '     ("Allow remote debugging for this browser instance")\n'
+        "  3. Open https://muse.ai/ and log in. Leave that tab open.\n"
+        "  4. Run this command. If Chrome asks to allow the connection,\n"
+        "     click Allow, then run it again if it failed before the click.\n"
+        "\n"
+        "That route requires agent-browser: npm i -g agent-browser\n"
+        "(install Node.js LTS from https://nodejs.org first if npm is missing).\n"
+        "\n"
+        "Stay in that same Chrome. Starting another Chrome with\n"
+        "--remote-debugging-port uses a different profile and has no muse.ai login."
+    )
+    p = a.add_parser(
+        "export",
+        help="copy the muse.ai login out of your browser",
+        description=export_help,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--browser", default="auto",
+                   choices=["auto", "firefox", *browsers.BROWSERS, "agent-browser"],
+                   help="where to read the login (default: auto = Chromium browsers "
+                        "on macOS, then Firefox, then agent-browser)")
+    p.set_defaults(fn=cmd_auth_export)
+
+    sub.add_parser("chat", help="plain line-by-line chat (the default with no command "
+                   "when the full-screen app can't run)").set_defaults(fn=_chat)
+    p = sub.add_parser("tui", help="full-screen app (OpenTUI); `chat` is the plain version",
+                       description="Full-screen app built on OpenTUI. Needs Bun 1.3.14 or later "
+                                   "(offers to install it). Bare `muse-cli` opens it on a terminal "
+                                   "when Bun is there; set MUSE_CLI_UI=plain to keep the plain chat.")
+    p.add_argument("--demo", action="store_true",
+                   help="made-up data for screenshots; never touches muse.ai")
+    p.set_defaults(fn=cmd_tui)
+    sub.add_parser("status", help="VM, session count, unread, identity").set_defaults(fn=cmd_status)
+    p = sub.add_parser("threads", help="list chats and side chats")
+    p.add_argument("--all", dest="archived", action="store_true", help="include archived")
+    p.set_defaults(fn=cmd_threads)
+    p = sub.add_parser("history", help="read chat messages")
+    p.add_argument("--thread", default=None); p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--raw", action="store_true")
+    p.add_argument("--download", metavar="DIR", default=None,
+                   help="also save files (images/videos) from these messages into DIR")
+    p.set_defaults(fn=cmd_history)
+    p = sub.add_parser("send", help="send the agent a message")
+    p.add_argument("text"); p.add_argument("--thread", default=None)
+    p.add_argument("--wait", type=int, default=90, help="seconds to wait for reply (0 = don't)")
+    p.add_argument("--download", metavar="DIR", default=None,
+                   help="save files the reply produced into DIR (needs --wait); waits until the "
+                        "chat is quiet for 15 s, at most --wait")
+    p.set_defaults(fn=cmd_send)
+    p = sub.add_parser("files", help="list files (images/videos) in recent messages")
+    p.add_argument("--thread", default=None); p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(fn=cmd_files)
+    p = sub.add_parser("download", help="download a file the agent produced")
+    p.add_argument("ref", help="sandbox:// path, media URL, message id, or history seq")
+    p.add_argument("-o", "--output", default=".", help="directory to save into (default .)")
+    p.add_argument("--thread", default=None, help="side chat to search for a message id/seq")
+    p.add_argument("--limit", type=int, default=50, help="messages to search for a message id/seq")
+    p.add_argument("-f", "--force", action="store_true", help="overwrite existing files")
+    p.set_defaults(fn=cmd_download)
+    p = sub.add_parser("watch", help="tail live agent events")
+    p.add_argument("--timeout", type=int, default=60); p.add_argument("--n", type=int, default=50)
+    p.add_argument("--all", action="store_true"); p.add_argument("--thread", default=None)
+    p.set_defaults(fn=cmd_watch)
+    p = sub.add_parser("feed", help="list feed units")
+    p.add_argument("--limit", type=int, default=None); p.add_argument("--raw", action="store_true")
+    p.set_defaults(fn=cmd_feed)
+    sub.add_parser("feed-status", help="feed refresh status").set_defaults(fn=cmd_feed_status)
+    p = sub.add_parser("feed-react", help="react to a feed unit")
+    p.add_argument("unit"); p.add_argument("reaction", nargs="?", default="love",
+                   choices=["like", "love", "dislike"], help="default: love")
+    p.set_defaults(fn=cmd_feed_react)
+    sub.add_parser("feed-prompt", help="show feed prompt").set_defaults(fn=cmd_feed_prompt)
+    sub.add_parser("goals", help="list goals").set_defaults(fn=cmd_goals)
+    p = sub.add_parser("goal", help="show one goal"); p.add_argument("id"); p.set_defaults(fn=cmd_goal)
+    sub.add_parser("ideas", help="list idea cards").set_defaults(fn=cmd_ideas)
+    p = sub.add_parser("idea", help="show one idea"); p.add_argument("id"); p.set_defaults(fn=cmd_idea)
+    p = sub.add_parser("idea-exec", help="execute an idea (agent acts on it)")
+    p.add_argument("id")
+    p.add_argument("--thread", default=None,
+                   help="side chat to run it in (the server may ignore this and use the main chat)")
+    p.set_defaults(fn=cmd_idea_exec)
+    p = sub.add_parser("tasks", help="list scheduled tasks (reminders, recurring jobs)")
+    p.add_argument("--raw", action="store_true"); p.set_defaults(fn=cmd_tasks)
+    p = sub.add_parser("task-runs", help="recent runs of scheduled tasks")
+    p.add_argument("--job", default=None, help="only runs of this task id")
+    p.add_argument("--limit", type=int, default=10); p.add_argument("--raw", action="store_true")
+    p.set_defaults(fn=cmd_task_runs)
+    p = sub.add_parser("task-run", help="run a scheduled task now (agent does the work)")
+    p.add_argument("id", help="task id from `tasks`"); p.set_defaults(fn=cmd_task_run)
+    p = sub.add_parser("voices", help="browse the voice catalog")
+    p.add_argument("--search", default=None, help="free-text search (name, accent, tone)")
+    p.add_argument("--gender", default=None, choices=["F", "M", "N"])
+    p.add_argument("--accent", default=None, help="e.g. American, British, Indian")
+    p.add_argument("--tone", default=None, help="e.g. Warm, Friendly, Calm")
+    p.add_argument("--limit", type=int, default=50); p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--raw", action="store_true"); p.set_defaults(fn=cmd_voices)
+    sub.add_parser("voice", help="show the agent's current voice").set_defaults(fn=cmd_voice)
+    p = sub.add_parser("email", help="the agent's Muse Mail inbox: mailbox and threads")
+    p.add_argument("--cursor", default=None, help="next_cursor from a previous page")
+    p.add_argument("--raw", action="store_true"); p.set_defaults(fn=cmd_email)
+    p = sub.add_parser("email-thread", help="read one Muse Mail thread")
+    p.add_argument("id"); p.add_argument("--raw", action="store_true")
+    p.set_defaults(fn=cmd_email_thread)
+    p = sub.add_parser("email-message", help="read one Muse Mail message")
+    p.add_argument("id"); p.add_argument("--raw", action="store_true")
+    p.set_defaults(fn=cmd_email_message)
+    p = sub.add_parser("email-attachment", help="save a Muse Mail attachment")
+    p.add_argument("message", help="message id"); p.add_argument("index", type=int,
+                   help="attachment index from email-thread / email-message")
+    p.add_argument("-o", "--output", default=".", help="directory to save into (default .)")
+    p.add_argument("-f", "--force", action="store_true", help="overwrite an existing file")
+    p.set_defaults(fn=cmd_email_attachment)
+    p = sub.add_parser("peers", help="Trusted Network status and connected Muse agents")
+    p.add_argument("--limit", type=int, default=50); p.add_argument("--raw", action="store_true")
+    p.set_defaults(fn=cmd_peers)
+    p = sub.add_parser("export-data", help="download all your agent's data as a ZIP")
+    p.add_argument("-o", "--output", default=".",
+                   help="directory (file name comes from the server) or .zip path (default .)")
+    p.add_argument("-f", "--force", action="store_true", help="overwrite an existing file")
+    p.add_argument("--timeout", type=int, default=None,
+                   help="seconds to wait (default: the web app's limit, 65 minutes)")
+    p.set_defaults(fn=cmd_export_data)
+    sub.add_parser("unread", help="unread counts").set_defaults(fn=cmd_unread)
+    p = sub.add_parser("seen", help="mark a thread seen"); p.add_argument("thread")
+    p.set_defaults(fn=cmd_seen)
+    p = sub.add_parser("session-start", help="start a new side chat")
+    p.add_argument("--title", default=None); p.set_defaults(fn=cmd_session_start)
+    for kind, help_text in [("rename", "rename a session"), ("pin", "pin a session"),
+                            ("unpin", "unpin a session"), ("archive", "archive a session"),
+                            ("unarchive", "unarchive a session"), ("delete", "delete a session")]:
+        p = sub.add_parser(f"session-{kind}", help=help_text)
+        p.add_argument("id")
+        if kind == "rename":
+            p.add_argument("title")
+        p.set_defaults(fn=cmd_session_op(kind))
+    sub.add_parser("wake", help="request a VM wake").set_defaults(fn=cmd_wake)
+    p = sub.add_parser("update", help="upgrade this install and its agent skill to the latest release")
+    p.add_argument("--skill", action="store_true",
+                   help="only install or refresh the agent skill (no package upgrade)")
+    p.set_defaults(fn=cmd_update)
+    p = sub.add_parser("raw", help="call any gateway method (escape hatch)")
+    p.add_argument("method"); p.add_argument("--body", default=None)
+    p.add_argument("--param", action="append", default=[], help="path param k=v (repeatable)")
+    p.add_argument("--timeout", type=int, default=None,
+                   help="seconds to wait (default: the method's own limit, else 30)")
+    p.set_defaults(fn=cmd_raw)
+    from . import extras  # fork commands: login, image, video, listen, serve, mcp
+    extras.register(sub)
+    return ap
+
+
+def main(argv=None):
+    # Windows pipes default to cp1252, which cannot print Vietnamese (or most non-Latin) JSON
+    for stream in (sys.stdout, sys.stderr):
+        if (getattr(stream, "encoding", "") or "").lower().replace("-", "") != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.cmd is None:
+        from . import tui
+        bun = tui.should_open()
+        if bun:
+            args.cmd, args.fn, args.bun, args.ask = "tui", cmd_tui, bun, False
+        else:
+            args.cmd, args.fn = "chat", _chat
+    # A piped command prints JSON. The notice stays off unless both streams
+    # are a terminal, and `update` is already doing the upgrade.
+    notice = None if args.cmd == "update" else start_update_check()
+    try:
+        try:
+            args.fn(args)
+            # Flush here: with a block-buffered pipe, a closed reader only
+            # surfaces at flush time, which would otherwise be after this handler.
+            sys.stdout.flush()
+        except AuthError as e:
+            print(f"auth error: {e}", file=sys.stderr)
+            sys.exit(2)
+        except GatewayError as e:
+            print(f"gateway error: {e}", file=sys.stderr)
+            sys.exit(3)
+        except TimeoutError as e:
+            print(f"timeout: {e}", file=sys.stderr)
+            sys.exit(4)
+        except BrokenPipeError:
+            # The reader (`head`, `jq -e`) closed early. Point stdout at devnull
+            # so the interpreter's exit-time flush does not raise again.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            sys.exit(141)
+        except KeyboardInterrupt:
+            print(file=sys.stderr)
+            sys.exit(130)
+    finally:
+        finish_update_check(notice)
+
+
+if __name__ == "__main__":
+    main()

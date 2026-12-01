@@ -1,5 +1,3 @@
-#!/bin/sh
-set -eu
-
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec node "$SCRIPT_DIR/server.mjs" "$@"
+#!/usr/bin/env sh
+# Kept for MCP clients registered with this path before 0.4 (Codex, Hermes): the server is now `muse-cli mcp`.
+exec muse-cli mcp "$@"

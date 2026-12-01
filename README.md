@@ -1,192 +1,400 @@
-# 🎭 muse-cli
+<div align="center">
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-brightgreen.svg)](https://www.python.org/)
-[![OpenAI Compatible](https://img.shields.io/badge/API-OpenAI%20Compatible-orange.svg)](https://platform.openai.com/docs/api-reference)
+# muse-cli
 
-**Unofficial CLI & OpenAI-Compatible Bridge for Muse.ai (Meta AI Personal Agent · Project Hatch)**
+Talk to your personal muse.ai AI agent from the terminal.
 
-Tích hợp toàn diện **Muse.ai** vào dòng lệnh (CLI), cung cấp cầu nối API chuẩn **OpenAI (`/v1/chat/completions`)**, hỗ trợ trò chuyện, viết code, sinh ảnh AI (Text-to-Image), sinh video AI (Text-to-Video & Image-to-Video) và tích hợp trực tiếp vào **`omp`**, **Cursor**, **Cline**, v.v.
+[![PyPI](https://img.shields.io/pypi/v/muse-cli?style=for-the-badge)](https://pypi.org/project/muse-cli/)
+[![Python](https://img.shields.io/pypi/pyversions/muse-cli?style=for-the-badge)](https://pypi.org/project/muse-cli/)
+[![Downloads](https://img.shields.io/pepy/dt/muse-cli?style=for-the-badge)](https://pepy.tech/project/muse-cli)
+[![License: MIT](https://img.shields.io/github/license/nikships/muse-cli?style=for-the-badge)](https://github.com/nikships/muse-cli/blob/main/LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/nikships/muse-cli?style=for-the-badge)](https://github.com/nikships/muse-cli/stargazers)
+[![Website](https://img.shields.io/badge/website-live-3fb950?style=for-the-badge)](https://muse-cli-web.web.app)
 
----
+</div>
 
-## 🌟 Tính năng nổi bật (Key Features)
+https://github.com/user-attachments/assets/8c9aefe8-c5a4-4e4b-9393-48e2325f99a9
 
-- 💬 **Terminal Chat & QA (`muse chat` / `muse ask`):** Trò chuyện tương tác trực tiếp với Muse ngay trong terminal.
-- 💻 **Tác vụ Coding:** Khả năng sinh mã nguồn hoàn chỉnh (HTML/JS Canvas game, script tự động hóa, thuật toán).
-- 🎨 **Tạo ảnh AI (`muse image`):** Sinh ảnh chất lượng cao từ văn bản (Text-to-Image) và tự động tải về máy.
-- 🎬 **Tạo video AI (`muse video`):** Sinh video hoạt họa từ văn bản (Text-to-Video).
-- 🖼️ ➔ 🎬 **Tạo video từ ảnh mẫu (`muse video --ref`):** Nhận diện nhân vật từ ảnh tham chiếu và sinh video chuyển động (Image-to-Video).
-- 🔌 **OpenAI-Compatible Bridge Server (`muse serve`):** Mở endpoint `http://127.0.0.1:8766/v1` chuẩn OpenAI để cắm thẳng vào **`omp`**, **Cursor**, **Cline**, hoặc gọi bằng `curl`.
-- 🤖 **Model Context Protocol (MCP) Server (`muse mcp`):** Cung cấp 4 typed tools (`muse_status`, `muse_ask`, `muse_generate_image`, `muse_generate_video`) chuẩn JSON-RPC qua stdio cho **Codex**, **Hermes**, **Claude Desktop**.
-- ⚡ **Tích hợp sẵn vào `omp` & `Hermes`:** Cung cấp model `muse-ai` trong `omp` và Skill `muse-multimedia`.
+> **Fork của [nikships/muse-cli](https://github.com/nikships/muse-cli)** (MIT) — lõi gateway của upstream (HTTPS auth + Noise-XX WebSocket, 402 method) cộng các lệnh riêng của fork:
+>
+> | Lệnh | Việc |
+> |---|---|
+> | `muse-cli listen "<chủ đề>" --platforms tiktok,instagram,threads,facebook --days 7` | Social listening: agent Muse đọc bài public gần đây, trả JSON `findings` (url, platform, excerpt, metrics đã thấy, trend, sentiment), `summary`, `not_covered`. Mỗi lần chạy một side chat riêng. |
+> | `muse-cli image "<prompt>" -o out.png` / `muse-cli video "<prompt>" -o out.mp4` | Sinh ảnh / video, tải file gốc qua gateway (không chụp màn hình). |
+> | `muse-cli ask "<câu hỏi>"` | Hỏi nhanh, in JSON `{ok, reply}`. |
+> | `muse-cli serve` | Bridge OpenAI `http://127.0.0.1:8766/v1` (model `muse-ai`) + `/api/ask`, `/api/generate-image`, `/api/generate-video`, `/api/listen`. |
+> | `muse-cli mcp` | MCP stdio: `muse_status`, `muse_ask`, `muse_generate_image`, `muse_generate_video`, `muse_listen` (`mcp/mcp-server` vẫn chạy được). |
+> | `muse-cli login` | Mở cửa sổ trình duyệt để đăng nhập và lưu cookie (cần `pip install playwright`); trên Windows/Linux không có Firefox. |
+>
+> Cài: `uv tool install git+https://github.com/nguyenanhducdeveloper86/muse-cli` (tên `muse-cli` trên PyPI là của upstream). Cookie cũ ở `~/.muse/cookies.txt` vẫn được đọc cho tới khi chạy `muse-cli auth export`. Bản 0.3 dùng Playwright đã bỏ; `--ref` (ảnh tham chiếu) chưa có trên gateway.
 
----
+## What is this?
 
-## 🚀 Cài đặt (Installation)
+A command-line client for your personal muse.ai AI agent: chat from the terminal, automate it with scripts, and manage side chats, feed, goals, ideas, and sessions without opening a browser. It speaks the app's own gateway protocol directly: HTTPS auth, then an encrypted Noise-XX WebSocket to your personal VM.
 
-### 1. Clone repository
+- **A full-screen app:** `muse-cli` opens a chat app built on [OpenTUI](https://github.com/anomalyco/opentui), with your chats, feed, goals, ideas, tasks, mail and files a keystroke away.
+- **Chat from the shell:** send a message and get the agent's reply back as JSON.
+- **Script it:** every command prints JSON, so it pipes into `jq`, cron jobs, and other AI agents.
+- **Full coverage:** named commands for the common tasks, plus a `raw` escape hatch for all 402 gateway methods.
+- **Agent-ready:** ships an agent skill so coding agents can drive your muse.ai agent for you.
+
+## Agents driving agents
+
+Prompt a coding agent, it activates the muse-cli skill and runs read-only
+commands for you. Live session below: a Droid worker runs `muse-cli status`
+and `muse-cli goals`, then reports back.
+
+![Droid agent using muse-cli to check status and goals](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/demo-agent.png)
+
+## Quick Start
+
 ```bash
-git clone https://github.com/nguyenanhducdeveloper86/muse-cli.git
+uv tool install muse-cli      # or: pipx install muse-cli   /   pip install muse-cli
+```
+
+The command is `muse-cli`. The name `muse` belongs to Muse Code on many machines.
+
+Want the agent skill too? The installer sets up the CLI and copies the skill
+to `~/.agents/skills/muse-cli`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nikships/muse-cli/main/install.sh | bash
+```
+
+Upgrade with `muse-cli update`. It also refreshes the agent skill if you installed one (the skill ships inside the package, so it always matches the CLI). `muse-cli update --skill` refreshes or installs just the skill, with no package upgrade, which is handy after `pip` or `pipx` installs. In a terminal it also checks PyPI once a day and, when a newer release exists, prints that command on stderr. It does not upgrade itself. Set `MUSE_NO_UPDATE_CHECK=1` to silence the notice. The check stays quiet when output is piped or `CI` is set. Remove with `uv tool uninstall muse-cli`.
+
+Logging in is a separate one-time step. On a Mac it is one command, run after
+you have logged in at https://muse.ai/ in your browser. Follow
+[Log in once](#log-in-once) before running any other command.
+
+## Log in once
+
+muse-cli borrows the login you already have in your browser, saves those
+cookies to `~/.config/muse-cli/cookies.txt` (mode `600`, only your user can
+read it), and after that talks to muse.ai directly. Access tokens are reused
+for up to 15 minutes (`tokens.json`, mode `600`), so commands start fast. When a command later says the cookies expired, repeat
+this section.
+
+### Easiest, on any system: Firefox
+
+1. Log in at https://muse.ai/ in Firefox.
+2. Run:
+
+```bash
+muse-cli auth export
+muse-cli status
+```
+
+Firefox keeps cookies unencrypted, so nothing else is needed: no Node.js, no
+debugging port, no keychain prompt, and Firefox can stay open. Success looks
+like `saved 10 muse.ai cookies to ... (from firefox (abc123.default-release))`.
+Every Firefox profile is checked and the newest login wins. Container tabs and
+private windows are not read. Force this route with `--browser firefox`.
+
+### On a Mac (Chrome, Brave, Arc, Edge or Chromium)
+
+1. Log in at https://muse.ai/ in your browser.
+2. Run:
+
+```bash
+muse-cli auth export
+muse-cli status
+```
+
+macOS asks once whether `security` may use the browser's **Safe Storage** key
+(that key decrypts the browser's cookie file). Click **Allow**, or **Always
+Allow** to skip the prompt next time. No Node.js and no debugging port are
+needed, and the browser can be closed.
+
+Success looks like this (the count varies):
+
+```
+saved 9 muse.ai cookies to /Users/you/.config/muse-cli/cookies.txt (from chrome (Default))
+```
+
+It reads every profile of every supported browser and uses the one that is
+logged in to muse.ai. Pick one with `--browser chrome|brave|arc|edge|chromium`.
+Unreadable profiles are skipped if another profile has a usable login.
+Only cookies valid for `muse.ai` are exported, not subdomain-only cookies.
+Expired cookies are ignored, and an empty or expired `hatch_sess` never
+replaces your saved login. If the cookie database keeps changing during the
+read, close the browser and retry.
+If nothing is logged in, the command says so and leaves the cookies file on
+disk as it was. `muse-cli status` then prints JSON with your VM id, how many
+chats you have, the unread count, and your identity. That means install and
+login both worked.
+
+### Chrome on Linux or Windows, or Safari: agent-browser or by hand
+
+Direct reading of Chromium browsers is macOS-only (Windows Chrome uses
+app-bound encryption), and Safari is not supported. Without a Firefox login
+(or with `muse-cli auth export --browser agent-browser`) the login
+is read from a running Google Chrome through [agent-browser](https://github.com/vercel-labs/agent-browser).
+Do the steps in order. Each one checks itself before you continue.
+
+#### 1. Install the cookie reader
+
+That package comes from npm, so you need Node.js first.
+
+```bash
+node --version    # if this fails, install Node.js LTS from https://nodejs.org
+                  # and open a new terminal
+npm i -g agent-browser
+agent-browser --version
+```
+
+`npm i -g` needs permission to write to npm's global bin directory. If it
+errors with `EACCES`, pick one and use it from then on: configure an
+[npm prefix you own](https://docs.npmjs.com/resolving-eacces-permissions-errors-when-installing-packages-globally),
+or run the install with the same rights you use for other global npm tools.
+Then check `command -v agent-browser` prints a path.
+
+#### 2. Let Chrome share cookies
+
+Open **Google Chrome**, the same profile you use for muse.ai. Paste this in
+the address bar:
+
+```
+chrome://inspect/#remote-debugging
+```
+
+Turn on remote debugging. The checkbox reads **Allow remote debugging for
+this browser instance**. Leave Chrome open.
+
+Turn this on while Chrome is already open and muse.ai is loaded. The export
+can see that window only after the switch is on. The page is in Chrome 144
+and newer.
+
+Stay in this window. Starting a second Chrome with
+`--remote-debugging-port` opens a different profile, and that profile does
+not have your muse.ai login.
+
+#### 3. Be logged in, on a muse.ai tab
+
+In that same Chrome window, open https://muse.ai/ and log in. Leave the tab
+open. The exporter reads whichever tab is active, so the muse.ai tab has to
+be the one in front when you run the next command.
+
+#### 4. Save the login
+
+```bash
+muse-cli auth export --browser agent-browser
+```
+
+Chrome may ask to allow the debugging connection. Click **Allow**. If the
+command already failed, run it again after you click Allow. Then run
+`muse-cli status` to check the connection.
+
+The command prints the fix on the failure itself. These are the ones it
+recognizes:
+
+| What it says | What to do |
+| --- | --- |
+| No running Chrome / remote debugging | The switch in step 2 is off. Turn it on in the Chrome you already have open, then run the command again. |
+| No muse.ai tab | Step 3. Open https://muse.ai/ in that same window and leave the tab open. |
+| No `hatch_sess` | The tab is open and you are logged out. Log in, then export again. The cookies file already on disk is left as it was. |
+| `agent-browser` is not installed | Step 1. `node --version`, then `npm i -g agent-browser`, then a new terminal. |
+| Daemon already running | A previous attempt is stuck. `agent-browser close`, then `muse-cli auth export --browser agent-browser`. |
+
+### Copy cookies by hand
+
+Use this when you don't have Node, or you don't want remote debugging on.
+
+1. In Chrome, open https://muse.ai/ and log in.
+2. Open DevTools (F12, or Ctrl+Shift+I) → **Application** → **Cookies** → `https://muse.ai`.
+3. Copy the cookies onto one line. `hatch_sess` has to be there. Separate cookies with `; ` (semicolon, space). A Netscape cookie jar (what curl writes) and a JSON object such as `{"hatch_sess": "..."}` also work. From a cookie jar, muse-cli reads only the `muse.ai` rows.
+
+```bash
+mkdir -p ~/.config/muse-cli
+printf '%s\n' 'hatch_sess=the-value-from-devtools; other_cookie=other_value' > ~/.config/muse-cli/cookies.txt
+chmod 600 ~/.config/muse-cli/cookies.txt
+muse-cli status
+```
+
+## Usage
+
+```bash
+muse-cli                                          # full-screen app on a terminal with Bun, else the plain chat
+muse-cli tui                                      # the full-screen app (`--demo`: made-up data, no account)
+muse-cli chat                                     # plain line-by-line chat
+muse-cli auth export --browser auto               # import the browser login (Firefox anywhere, Chromium on macOS)
+muse-cli threads                                  # main chat + side chats
+muse-cli history --limit 5                        # recent messages
+muse-cli history --thread <session-id> --limit 5  # one side chat
+muse-cli send "summarize my unread" --wait 120    # send + wait for the reply
+muse-cli watch --timeout 60                       # tail live agent events
+muse-cli files --limit 20                         # images/videos in recent messages
+muse-cli download <seq|message-id|sandbox://...> -o ./out   # save agent-made files
+muse-cli history --limit 3 --download ./out       # save files from these messages
+muse-cli send "make a cat video" --wait 300 --download ./out   # waits for the chat to go quiet (15 s), at most --wait
+muse-cli watch --thread <session-id>              # tail one side chat
+
+muse-cli unread                                   # unread counts
+muse-cli feed --limit 5
+muse-cli feed-status                              # also: feed-prompt
+muse-cli feed-react <unit-id> love                # or like, dislike
+muse-cli goals                                    # one goal: muse-cli goal <id>
+muse-cli ideas                                    # one idea: muse-cli idea <id>
+muse-cli idea-exec <idea-id>                      # agent acts on the idea
+
+muse-cli tasks                                    # scheduled tasks (reminders, recurring jobs)
+muse-cli task-runs --job <task-id> --limit 5      # recent runs, all tasks without --job
+muse-cli task-run <task-id>                       # run a scheduled task now
+muse-cli voices --gender F --accent British       # voice catalog; also --search, --tone
+muse-cli voice                                    # the agent's current voice
+muse-cli email                                    # Muse Mail: mailbox + threads (--cursor for more)
+muse-cli email-thread <thread-id>                 # messages in a thread; also email-message <id>
+muse-cli email-attachment <message-id> 0 -o ./out # save attachment number 0
+muse-cli peers                                    # Trusted Network status and connected agents
+muse-cli export-data -o ./out                     # download all your agent's data as a ZIP
+
+muse-cli session-start --title "trip planning"    # new side chat
+muse-cli session-rename <id> "new title"
+muse-cli session-archive <id>                     # also: pin, unpin, unarchive, delete
+muse-cli seen <thread-id>
+muse-cli wake
+muse-cli raw <method> --body '{}'                 # escape hatch: any of 402 gateway methods
+```
+
+### The full-screen app
+
+![The muse-cli full-screen app in demo mode](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/tui.png)
+
+On a terminal, `muse-cli` opens a full-screen app built on
+[OpenTUI](https://github.com/anomalyco/opentui). It needs
+[Bun](https://bun.sh) 1.3.14 or later; `muse-cli tui` offers to install it.
+The first run copies the app to `~/.cache/muse-cli/tui` and installs its
+dependencies, which takes a few seconds once per release.
+
+- Replies stream in as they arrive, with Markdown, code blocks and file chips.
+  Press Enter on a file to save it to `~/Downloads/muse`.
+- Your chats sit on the left. `Tab` moves between them and the message box,
+  `Ctrl+N` starts a side chat.
+- `Ctrl+K` jumps to any chat, space or action. `Alt+1` to `Alt+7` open Chat,
+  Feed, Goals, Ideas, Tasks, Mail and Files. Type `/` for commands, `F1` for
+  every shortcut.
+- `Ctrl+C` clears the message box, and quits when it is empty.
+
+`muse-cli tui --demo` runs it on made-up data and never contacts muse.ai.
+Set `MUSE_CLI_UI=plain` to make bare `muse-cli` open the plain chat instead.
+Without Bun, or when stdin or stdout is not a terminal, `muse-cli` opens the
+plain chat. Problems are logged to `~/.config/muse-cli/tui.log`.
+
+### The plain chat
+
+`muse-cli chat` prints plain text, one message per line, so it works well
+with screen readers. It resumes the conversation you used last; type `/help`
+inside it for `/chats`, `/open N`, `/main`, `/new`, `/history`, and `/login`.
+Any command above can also be run with a leading slash (`/status`, `/goals`,
+`/files`, etc.) with `<TAB>` auto-completion.
+
+Every other command prints JSON. Your VM is auto-discovered from your session, and a
+random device id is generated on first run.
+
+Some features are rolled out per account. When yours does not have one, the
+command exits with a gateway error that names it, for example
+`email_not_enabled` for Muse Mail. `peers` reports when the Trusted Network is
+turned off instead of failing. `export-data` streams the ZIP to disk (the
+server picks the file name), so a large agent does not need the memory.
+
+Pipe it into other tools:
+
+```bash
+muse-cli send "what's on my calendar today?" | jq -r .reply.text
+```
+
+## How it works
+
+![how muse-cli connects](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/how-it-works.webp)
+
+![muse-cli connection flow](https://raw.githubusercontent.com/nikships/muse-cli/main/assets/flow.webp)
+
+See [docs/PROTOCOL.md](https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md)
+for the full protocol notes, including the method table and the server quirks
+found during reverse engineering.
+
+## Documentation
+
+| Resource | Description |
+|----------|-------------|
+| [skills/muse-cli/SKILL.md](https://github.com/nikships/muse-cli/blob/main/skills/muse-cli/SKILL.md) | Agent skill: install check, auth setup, command reference |
+| [docs/PROTOCOL.md](https://github.com/nikships/muse-cli/blob/main/docs/PROTOCOL.md) | Gateway protocol reference: auth chain, Noise transport, framing, method quirks |
+| [routes.json](https://github.com/nikships/muse-cli/blob/main/src/muse_cli/routes.json) | All 402 gateway methods with paths and services |
+| `muse-cli raw --help` | Escape hatch for calling any gateway method directly |
+
+## Development
+
+```bash
+git clone https://github.com/nikships/muse-cli.git
 cd muse-cli
+uv run muse-cli --help
+uv run python -m unittest discover -s tests   # unit tests (no network)
+cd src/muse_cli/tui && bun install && bun test && bunx tsc --noEmit   # app tests
+MUSE_CLI_TUI_DIR=$PWD uv run muse-cli tui --demo   # run the app from the checkout
 ```
 
-### 2. Cài đặt thư viện
-```bash
-python3 -m pip install -r requirements.txt
-python3 -m playwright install chromium
+```
+muse-cli/
+assets/              README artwork (generated with Muse Image) and app screenshots
+docs/PROTOCOL.md     protocol reference for re-derivation
+docs/TUI.md          the full-screen app and its bridge protocol
+scripts/             release version bump (used by CI), route table extractor
+site/                landing page (Firebase Hosting)
+skills/muse-cli/     agent skill
+src/muse_cli/
+  cli.py             argument parsing and all commands
+  chat.py            plain interactive chat (`muse-cli chat`)
+  tui.py             launches the full-screen app (finds Bun, caches the app)
+  tui/               the full-screen app: TypeScript on OpenTUI and Bun
+  bridge.py          JSON-lines bridge the app talks to muse.ai through
+  demo.py            made-up data for `muse-cli tui --demo`
+  browsers.py        reads the muse.ai login from Firefox, or Chromium browsers on macOS
+  gateway.py         gateway client (auth, Noise transport, subscriptions)
+  update.py          daily update notice and `muse-cli update`
+  skill.py           installs and refreshes the bundled agent skill
+  routes.json        402 gateway methods extracted from the web client
+  desc0.bin          protobuf descriptors for the wire framing
+  desc1.bin
+tests/               unit tests (no network)
+install.sh           CLI + skill installer
+pyproject.toml
 ```
 
-### 3. Cài đặt lệnh toàn cục (Tùy chọn)
-```bash
-pip install -e .
-# Hoặc tạo symlink:
-ln -sf $(pwd)/start.sh ~/.local/bin/muse
-```
+See [AGENTS.md](https://github.com/nikships/muse-cli/blob/main/AGENTS.md) for
+release flow and contributor notes. Merging to `main` publishes a release.
+
+## Setup notes
+
+- Login is the [Log in once](#log-in-once) section above. Cookies live at
+  `~/.config/muse-cli/cookies.txt` (mode 600). Access and gateway tokens are
+  cached in `tokens.json` (mode 600) for 15 minutes and refetched when refused.
+- On every system, `auth export` reads Firefox's `cookies.sqlite`, which holds
+  plain values. On macOS it first decrypts the muse.ai cookies from Chromium
+  browsers' cookie files, using the browser's Safe Storage key from your login
+  keychain. Without either login it reads Google Chrome through
+  [agent-browser](https://github.com/vercel-labs/agent-browser), which needs
+  Chrome open with remote debugging on (`chrome://inspect/#remote-debugging`)
+  and a logged-in muse.ai tab in front.
+- Respect muse.ai's terms and rate limits. Internal APIs are unversioned and
+  can change; if calls fail, re-derive from a fresh app bundle.
+
+## Contributing
+
+Issues and PRs welcome. If the protocol drifts, the most useful contribution
+is a note of which method broke and the new server error text.
+
+<a href="https://github.com/nikships/muse-cli/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=nikships/muse-cli" />
+</a>
+
+## License
+
+MIT. See [LICENSE](https://github.com/nikships/muse-cli/blob/main/LICENSE).
 
 ---
 
-## 🔑 Thiết lập xác thực (Authentication)
+<div align="center">
 
-### Cách 1: Tự động hoàn toàn (Khuyên dùng — Không cần F12)
-Chỉ cần chạy lệnh:
-```bash
-muse login
-```
-1. Cửa sổ Google Chrome sẽ tự động bật lên tại `https://muse.ai/`.
-2. Bạn chỉ việc đăng nhập tài khoản Muse.ai / Meta của bạn trên cửa sổ web vừa mở.
-3. Ngay khi đăng nhập xong, công cụ sẽ **tự động bắt cookies**, lưu vào `~/.muse/cookies.txt` và tự động đóng trình duyệt lại. **Bạn không cần đụng tới F12 hay copy chuỗi cookie dài dòng.**
+[![Star History Chart](https://api.star-history.com/svg?repos=nikships/muse-cli&type=Date)](https://star-history.com/#nikships/muse-cli&Date)
 
----
-
-### Cách 2: Nhập thủ công (Dành cho VPS / Headless Server qua SSH)
-Nếu máy chủ của bạn không có màn hình hiển thị:
-```bash
-muse login --manual
-```
-+- Mở `https://muse.ai/` trên máy tính cá nhân, nhấn `F12` → tab **Network** (hoặc **Application** → **Cookies**).
-+- Copy chuỗi Cookie header và dán vào terminal.
-
----
-
-Kiểm tra kết nối:
-```bash
-muse status
-```
-
----
-
-## 📖 Hướng dẫn sử dụng (CLI Usage)
-
-### 1. Trò chuyện & Hỏi đáp
-```bash
-# Hỏi nhanh 1 câu:
-muse ask "1 + 1 bằng mấy?"
-
-# Trò chuyện tương tác liên tục:
-muse chat
-```
-
-### 2. Sinh ảnh AI (Text-to-Image)
-```bash
-muse image "Một chú mèo con phi hành gia đang trôi nổi trong không gian vũ trụ" -o kitten_astro.png
-```
-
-### 3. Sinh video AI (Text-to-Video)
-```bash
-muse video "Một chú robot nhỏ đang pha cà phê buổi sáng" -o robot_coffee.mp4
-```
-
-### 4. Sinh video từ ảnh tham chiếu (Image-to-Video)
-```bash
-muse video "Nhân vật này đang mỉm cười và vẫy tay chào" --ref my_character.png -o character_wave.mp4
-```
-
----
-
-## 🔌 Dựng OpenAI Bridge Server cho omp / Cursor / Cline
-
-Khởi động server cầu nối cục bộ:
-```bash
-muse serve
-# Mặc định lắng nghe tại: http://127.0.0.1:8766/v1
-```
-
-### Test nhanh bằng cURL chuẩn OpenAI:
-```bash
-curl http://127.0.0.1:8766/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "muse-ai",
-    "messages": [{"role": "user", "content": "Xin chào Muse!"}]
-  }'
-```
-
----
-
-## 🤖 Chế độ MCP Server cho AI Agents (Codex / Hermes / Claude Desktop)
-
-Khởi động MCP Server qua stdio:
-```bash
-muse mcp
-# Hoặc chạy launcher trực tiếp:
-./mcp/mcp-server
-```
-
-### Đăng ký vào Codex:
-```bash
-codex mcp add muse -- /Users/ducna/muse-bridge/mcp/mcp-server
-```
-
-### Đăng ký vào Hermes:
-```bash
-hermes mcp add muse --command node --args /Users/ducna/muse-bridge/mcp/server.mjs <<< "Y"
-```
-
----
-
-## ⚡ Tích hợp vào OMP (Oh My Pi / Coding Agent)
-
-### Cách 1: Sử dụng như một LLM Model trong `omp`
-Thêm cấu hình vào `~/.omp/agent/models.yml`:
-```yaml
-providers:
-  muse:
-    baseUrl: http://127.0.0.1:8766/v1
-    apiKey: muse-local-key
-    api: openai-completions
-    models:
-    - id: muse-ai
-      name: Muse.ai Personal Agent (Meta AI)
-      input: [text]
-      contextWindow: 128000
-      maxTokens: 8192
-```
-
-Khởi chạy `omp` với model Muse:
-```bash
-omp --model muse/muse-ai
-```
-
-### Cách 2: Sử dụng Muse làm Tool sinh ảnh / video trong `omp`
-Copy hoặc symlink skill vào thư mục `~/.omp/skills/`:
-```bash
-ln -sf $(pwd)/skills/muse-multimedia ~/.omp/skills/muse-multimedia
-```
-Trong phiên làm việc của `omp`, bạn có thể giao nhiệm vụ trực tiếp:
-> *"Hãy dùng lệnh `muse image` tạo cho tôi ảnh banner..."*  
-> *"Hãy dùng `muse video` tạo video demo..."*
-
----
-
-## 🔒 Bảo mật (Security & Privacy)
-
-- File cookie cá nhân (`cookies.txt`, `~/.muse/cookies.txt`, `.env`) và các sản phẩm sinh ra (`*.png`, `*.mp4`) được đưa vào `.gitignore` nghiêm ngặt, **không bao giờ bị đẩy lên GitHub**.
-- Kết nối được thực hiện cục bộ giữa máy của bạn và `muse.ai` qua phiên trình duyệt Playwright an toàn.
-
----
-
-## 📄 Bản quyền (License)
-
-Phát hành theo giấy phép [MIT License](LICENSE).
-Tác giả: Duc Nguyen (nguyenanhducdeveloper@gmail.com).
+</div>
