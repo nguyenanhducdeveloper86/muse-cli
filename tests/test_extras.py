@@ -96,6 +96,26 @@ class GenerateTest(unittest.TestCase):
         os.remove(none["path"])
 
 
+class WakeTest(unittest.TestCase):
+    def test_sleeping_vm_is_woken_then_retried(self):
+        calls = []
+
+        def gw(*a, **kw):
+            calls.append(1)
+            if len(calls) < 3:
+                raise RuntimeError("curl: (22) Refused WebSocket upgrade: 502")
+            return "gw"
+        with patch.object(C, "Gateway", side_effect=gw), patch.object(C, "_wake") as wake, patch.object(C.time, "sleep"):
+            self.assertEqual(C._open_waking("c", "vm", "at", "ht"), "gw")
+        wake.assert_called_once_with("c", "at", "vm")
+        self.assertEqual(len(calls), 3)
+
+    def test_other_errors_are_not_woken(self):
+        with patch.object(C, "Gateway", side_effect=RuntimeError("403")), patch.object(C, "_wake") as wake:
+            self.assertRaises(RuntimeError, C._open_waking, "c", "vm", "at", "ht")
+        wake.assert_not_called()
+
+
 class McpTest(unittest.TestCase):
     def test_handshake_list_and_errors(self):
         init = X.mcp_handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})

@@ -80,9 +80,42 @@ def connect(cfg):
     vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
     access_token = fetch_access_token(cookies)
     hatch_token = fetch_hatch_token(cookies, access_token, vm_id)
-    gw = Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
+    gw = _open_waking(cookies, vm_id, access_token, hatch_token)
     _save_tokens(cookies, {"vm_id": vm_id, "access_token": access_token, "hatch_token": hatch_token})
     return gw
+
+
+# An idle muse.ai VM sleeps: its WebSocket upgrade answers 502/503/504 until it is woken (30-60 s).
+_ASLEEP = re.compile(r"WebSocket upgrade: 50[234]")
+WAKE_WAIT = 150
+
+
+def _wake(cookies, access_token, vm_id):
+    from curl_cffi import requests as rq
+    from .gateway import _hatch_headers
+    return rq.post("https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, access_token),
+                   json={"vm_id": vm_id, "retry_count": 0}, impersonate="chrome", timeout=15)
+
+
+def _open_waking(cookies, vm_id, access_token, hatch_token):
+    """Open the gateway; a sleeping VM is woken once, then retried every 10 s up to WAKE_WAIT."""
+    try:
+        return Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
+    except Exception as e:
+        if not _ASLEEP.search(str(e)):
+            raise
+    print("muse.ai VM is asleep; waking it...", file=sys.stderr)
+    _wake(cookies, access_token, vm_id)
+    deadline = time.time() + WAKE_WAIT
+    while True:
+        time.sleep(10)
+        try:
+            return Gateway(cookies, vm_id=vm_id, access_token=access_token, hatch_token=hatch_token)
+        except Exception as e:
+            if not _ASLEEP.search(str(e)):
+                raise
+            if time.time() > deadline:
+                raise TimeoutError(f"the muse.ai VM did not wake within {WAKE_WAIT}s ({e})") from e
 
 
 def _token_key(cookies):
@@ -1171,9 +1204,7 @@ def cmd_wake(_args):
     cookies = load_cookies(cfg["cookies_file"])
     at = fetch_access_token(cookies)
     vm_id = cfg.get("vm_id") or fetch_session_info(cookies)["vm_id"]
-    resp = rq.post("https://muse.ai/api/hatch/vm/wake", headers=_hatch_headers(cookies, at),
-                   json={"vm_id": vm_id, "retry_count": 0},
-                   impersonate="chrome", timeout=15)
+    resp = _wake(cookies, at, vm_id)
     out({"status": resp.status_code, "body": resp.json() if resp.text else None})
 
 
@@ -1432,6 +1463,12 @@ def main(argv=None):
         except TimeoutError as e:
             print(f"timeout: {e}", file=sys.stderr)
             sys.exit(4)
+        except Exception as e:
+            # transport failures (curl_cffi) are gateway errors to callers, not a traceback
+            if type(e).__module__.startswith("curl_cffi"):
+                print(f"gateway error: {e}", file=sys.stderr)
+                sys.exit(3)
+            raise
         except BrokenPipeError:
             # The reader (`head`, `jq -e`) closed early. Point stdout at devnull
             # so the interpreter's exit-time flush does not raise again.
